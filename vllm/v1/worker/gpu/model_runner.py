@@ -222,6 +222,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
 
         self.device = device
+        self.kv_compression = None
         self.dtype = self.model_config.dtype
         self.kv_cache_dtype = self.dtype
         if self.cache_config.cache_dtype != "auto":
@@ -1665,6 +1666,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def prepare_attn(
         self, input_batch: InputBatch
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        if self.kv_compression is not None:
+            return self.kv_compression.prepare_batch(input_batch)
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
 
@@ -1728,6 +1731,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+
+        if self.kv_compression is not None:
+            self.kv_compression.after_forward(logits)
 
         # A diffusion prefill has no logit rows even when a bitmask row
         # arrived for it.
@@ -2044,6 +2050,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
+
+        if self.kv_compression is not None and not dummy_run:
+            self.kv_compression.adjust_attn_metadata(attn_metadata)
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
@@ -2408,6 +2417,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
 
+        if self.kv_compression is not None:
+            return self.kv_compression.finish_output(async_output)
         return async_output
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:

@@ -36,6 +36,9 @@ class TokensInput(_InputOptions):
     prompt_token_ids: list[int]
     """The token IDs of the prompt."""
 
+    kv_prompt_spans: NotRequired[list]
+    """Optional verified logical spans from the configured compression policy."""
+
     prompt: NotRequired[str]
     """The prompt text corresponding to the token IDs, if available."""
 

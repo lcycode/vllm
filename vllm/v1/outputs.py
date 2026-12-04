@@ -303,6 +303,9 @@ class ModelRunnerOutput:
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None
 
+    # Requests whose policy selected resident KV to compact after sampling.
+    kv_compression_req_ids: list[str] | None = None
+
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
 
     # ``None`` when ``return_sampling_mask`` is off.

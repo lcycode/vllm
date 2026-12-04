@@ -84,6 +84,8 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    kv_cache_manager_cls = KVCacheManager
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -348,7 +350,7 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
-        self.kv_cache_manager = KVCacheManager(
+        self.kv_cache_manager = self.kv_cache_manager_cls(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
@@ -870,6 +872,10 @@ class Scheduler(SchedulerInterface):
                 self.max_model_len
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
+            )
+
+            num_new_tokens = self._limit_forward(
+                request, request.num_computed_tokens, num_new_tokens
             )
 
             # Apply Mamba alignment before encoder caps.
@@ -1394,6 +1400,11 @@ class Scheduler(SchedulerInterface):
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
+                    num_new_tokens = self._limit_forward(
+                        request, num_computed_tokens, num_new_tokens
+                    )
+                    if num_new_tokens <= 0:
+                        break
                     assert num_new_tokens > 0
 
                     # Apply Mamba alignment before encoder caps.
@@ -1895,6 +1906,10 @@ class Scheduler(SchedulerInterface):
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
+
+    def _limit_forward(self, request: Request, start: int, tokens: int) -> int:
+        """Allow custom schedulers to stop before a cache lifecycle boundary."""
+        return tokens
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER

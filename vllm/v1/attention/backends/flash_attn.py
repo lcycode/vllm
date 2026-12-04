@@ -1066,6 +1066,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 class FlashAttentionImpl(AttentionImpl):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
+    kv_query_observer = None
 
     def __init__(
         self,
@@ -1434,7 +1435,14 @@ class FlashAttentionImpl(AttentionImpl):
                 block_table = block_table[:, :num_pages]
                 num_splits = 1
 
-            _FA4_DENSE_ATTENTION_KERNEL(
+            attend = _FA4_DENSE_ATTENTION_KERNEL
+            if self.kv_query_observer is not None:
+                from vllm.v1.kv_compression.attention import observe_attention
+
+                attend = functools.partial(
+                    observe_attention, self.kv_query_observer, query, kv_cache
+                )
+            attend(
                 q=query[:num_actual_tokens],
                 k=key_cache,
                 v=value_cache,

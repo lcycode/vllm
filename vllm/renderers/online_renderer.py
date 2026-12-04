@@ -179,7 +179,10 @@ class OnlineRenderer:
         log_error_stack: bool = False,
     ) -> None:
         self.model_config = model_config
+        from vllm.v1.kv_compression import get_prompt_labeler
+
         self.renderer = renderer
+        self.kv_label_prompt = get_prompt_labeler(renderer.config)
         self.request_logger = request_logger
 
         self.enable_auto_tools = enable_auto_tools
@@ -841,6 +844,18 @@ class OnlineRenderer:
                     if (v := getattr(request, k, None)) is not None
                 },
                 skip_mm_cache=skip_mm_cache,
+            )
+
+        if self.kv_label_prompt and engine_input["type"] == "token":
+            from vllm.v1.kv_compression.inputs import label_rendered_prompt
+
+            await label_rendered_prompt(
+                self.kv_label_prompt,
+                renderer,
+                engine_input,
+                conversation,
+                chat_params,
+                request,
             )
 
         # tool parsing is done only if a tool_parser has been set and if

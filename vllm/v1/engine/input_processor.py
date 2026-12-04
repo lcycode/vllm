@@ -32,6 +32,7 @@ from vllm.utils.async_utils import make_async
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.kv_compression.inputs import prepare_compression_input
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 logger = init_logger(__name__)
@@ -435,6 +436,7 @@ class InputProcessor:
         if isinstance(params, SamplingParams):
             # TODO: can we avoid cloning here in multiproc case?
             sampling_params = params.clone()
+            prepare_compression_input(self.vllm_config, sampling_params, decoder_input)
             # Resolve on the request-local copy: `params` may be shared across
             # prompts, requests and even engines by the caller.
             assert watermarking is not None

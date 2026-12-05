@@ -291,62 +291,6 @@ def test_turn_budget_reclaims_only_when_exact_suffix_needs_space(
         assert [pos for pos, _, _ in state.policy.positions] == list(range(6, 14))
 
 
-def test_legacy_short_turn_preserves_initial_watermark_on_exact_resume(monkeypatch):
-    from vllm.v1.kv_compression.methods.pacekv import PaceKVPolicy
-
-    spec = FullAttentionSpec(
-        block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
-    )
-    cache = SessionCacheManager(
-        KVCacheConfig(20, [], [KVCacheGroupSpec(["attn"], spec)]),
-        64,
-        4,
-        4,
-        enable_caching=False,
-    )
-
-    def factory():
-        return PaceKVPolicy(
-            tokenizer=None,
-            num_layers=1,
-            device="cpu",
-            warmup=0,
-            initial_watermark=32,
-            capacity=64,
-            growth=0,
-            headroom=8,
-            window=0,
-            ranking="recency",
-            fixed_ratio=0.8,
-        )
-
-    adapter, _ = bind_cpu_worker(cache, monkeypatch, factory=factory)
-    first = request("short", list(range(4)))
-    first.sampling_params.extra_args["kv_prompt_spans"] = [[4, "answer", 1]]
-    assert cache.allocate_slots(first, 4) is not None
-    schedule_new(cache, first)
-    state = adapter.active[first.request_id]
-    state.policy.append(0, first.prompt_token_ids, 0)
-    first.append_output_token_ids([4])
-    first.num_computed_tokens = 4
-    first.status = RequestStatus.FINISHED_STOPPED
-    cache.finish(first)
-    cache.free(first)
-    assert cache.idle[None, "agent"].limit.next_event == 32
-
-    second = request("continue", list(range(6)))
-    second.sampling_params.extra_args["kv_prompt_spans"] = [
-        [4, "answer", 1],
-        [6, "tool_result", 1],
-    ]
-    blocks, seen, _ = cache.get_computed_blocks(second)
-    assert seen == 4
-    assert cache.allocate_slots(second, 2, seen, blocks) is not None
-    schedule_new(cache, second)
-    assert adapter.active[second.request_id] is state
-    assert cache.limits[second.request_id].next_event == 32
-
-
 def test_prefix_misses_failed_admission_and_pressure_release(engine):
     manager, adapter, _, _, _ = engine
     ids = list(range(1, 13))

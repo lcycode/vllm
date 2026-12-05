@@ -29,10 +29,3 @@ class BudgetConfig:
     init_budget: int = 512  # starting budget (entries)
     scale_up: float = 1.75
     upper: int = 30_000
-    # Extension (not in the paper): allow the budget to shrink again when confidence
-    # keeps rising.
-    bidirectional: bool = False
-    shrink_patience: int = 3  # consecutive positive-slope compressions before shrinking
-    shrink_slope: float = 0.0  # slope must exceed this to count as "rising"
-    scale_down: float = 1.75
-    lower: int = 256

@@ -9,14 +9,9 @@ if TYPE_CHECKING:
 
     from .scheduler import CompressionScheduler
 
-_ACTKV = "vllm.v1.kv_compression.methods.actkv.ActKVPolicy"
-_PACEKV = "vllm.v1.kv_compression.methods.pacekv.PaceKVPolicy"
 _POLICY_PATHS = {
-    "actkv": _ACTKV,
-    "pacekv": _PACEKV,
-    "actkv.vllm.ActKVPolicy": _ACTKV,
-    "actkv.vllm.ProgressiveKVPolicy": _PACEKV,
-    "actkv.progressive_vllm.ProgressiveKVPolicy": _PACEKV,
+    "actkv": "vllm.v1.kv_compression.methods.actkv.ActKVPolicy",
+    "pacekv": "vllm.v1.kv_compression.methods.pacekv.PaceKVPolicy",
 }
 
 
@@ -25,14 +20,8 @@ def compression_config(config: "VllmConfig") -> dict[str, Any] | None:
     options = additional.get("kv_compression") if isinstance(additional, dict) else None
     if options is not None and not isinstance(options, dict):
         raise ValueError("kv_compression must be a configuration object")
-    if (
-        options
-        and isinstance(policy := options.get("policy"), str)
-        and policy in _POLICY_PATHS
-    ):
-        if policy.endswith(".ProgressiveKVPolicy"):
-            legacy = {"trigger": "watermark", **options.get("options", {})}
-            return dict(options, policy=_PACEKV, options=legacy)
+    policy = options.get("policy") if options else None
+    if isinstance(policy, str) and policy in _POLICY_PATHS:
         return dict(options, policy=_POLICY_PATHS[policy])
     return options
 

@@ -6,13 +6,6 @@
 class SnapshotStatsWorkerExtension:
     """Opt-in named worker RPC for inspecting snapshots in offline measurements."""
 
-    def drain_page_trace(self):
-        """Drain allocations as (logical end, full bytes, recurrent bytes)."""
-        adapter = self.model_runner.kv_compression
-        points = getattr(adapter, "page_trace", [])
-        adapter.page_trace = []
-        return points
-
     def actkv_snapshot_stats(self):
         parked = self.model_runner.kv_compression.parked
         return [

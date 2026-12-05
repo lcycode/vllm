@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright (c) 2026 Maurya Panchal
-"""Session-local progressive eviction over a shared set of resident positions."""
+"""Session-local PaceKV eviction over a shared set of resident positions."""
 
 from __future__ import annotations
 
@@ -16,30 +16,27 @@ from ..kernels.lse_attn import action_scores, action_scores_ref
 from ..markers import MARKERS_ARG, QWEN_MARKERS, request_markers
 from ..policy import KVCompressionPolicy
 from ..schedule import ScheduleOptions
-from .pacekv_config import KINDS, TurnBudgetConfig, category, pacekv_config, quotas
+from .pacekv_config import pacekv_config
 from .pacekv_labels import prompt_layout
 
 
 class PaceKVPolicy(KVCompressionPolicy):
-    """Own logical history, attention ranking, and progressive retention rules.
+    """Own logical history, attention ranking, and the turn-end history budget.
 
     Forward limits and compaction receipts are the engine-facing contract.
-    Whether selection uses turn-end logarithmic budgets or legacy watermarks
-    is internal to this policy; both preserve fixed and recent positions.
+    Fixed messages and the most recent observation window always survive;
+    older nonfixed positions compete for the logarithmic budget.
     """
 
-    label_prompt = staticmethod(prompt_layout)
     tracks_forward = True
 
     def __init__(self, *, tokenizer, num_layers, device, markers=None, **options):
         self.cfg = pacekv_config(options)
-        self.at_turn_end = isinstance(self.cfg, TurnBudgetConfig)
         self.tokenizer = tokenizer
         self.device = torch.device(device)
         self.layers = num_layers
         self.positions = []  # ordered (logical position, text subtype, step)
         self.fixed_count = 0  # fixed positions are always resident
-        self.original = Counter()  # original token counts, including evicted entries
         self.logical = self.step = self.decoded = self.sampled = 0
         self.events = []
         self._pending_event = None
@@ -79,21 +76,10 @@ class PaceKVPolicy(KVCompressionPolicy):
     def bind_cache_geometry(self, block_size, max_model_len):
         """Use allocator pages, which can contain several attention kernel pages."""
         self.block_size = block_size
-        if self.at_turn_end:
-            self.cfg.capacity = min(self.cfg.capacity or max_model_len, max_model_len)
+        self.cfg.capacity = min(self.cfg.capacity or max_model_len, max_model_len)
 
     def scheduling(self) -> ScheduleOptions:
-        c = self.cfg
-        if self.at_turn_end:
-            return dict(trigger="turn_end", capacity=c.capacity, early=False)
-        return dict(
-            initial=c.initial_watermark,
-            capacity=c.capacity,
-            early=c.early,
-            trigger=c.trigger,
-            window=c.window,
-            warmup=c.warmup,
-        )
+        return ScheduleOptions(capacity=self.cfg.capacity)
 
     def start_prompt(self, layout, prompt_end, resume, cause):
         self.layout = layout
@@ -136,7 +122,7 @@ class PaceKVPolicy(KVCompressionPolicy):
                     _, kind, step = self.layout[idx]
                 else:
                     kind, step = "unknown", self.decode_step
-            elif self.at_turn_end and self.cfg.query_mode != "tool":
+            elif self.cfg.query_mode != "tool":
                 # Uniform sampling only needs to know that generated KV is
                 # nonfixed. Avoid decoding text markers for every model token.
                 kind, step = "unknown", self.decode_step
@@ -149,10 +135,7 @@ class PaceKVPolicy(KVCompressionPolicy):
             if pos < protected:
                 kind = "fixed"
             self.positions.append((pos, kind, step))
-            if self.at_turn_end:
-                self.fixed_count += kind == "fixed"
-            else:
-                self.original[category(kind), step] += 1
+            self.fixed_count += kind == "fixed"
             self.step = max(self.step, step)
         self.logical += len(ids)
         self.peak = max(self.peak, len(self.positions))
@@ -220,24 +203,18 @@ class PaceKVPolicy(KVCompressionPolicy):
             self.observed_layers = 0
             self.layer_sum = None
 
-    def select_event(self, reason, next_step=None, *, reserve=0):
+    def select_event(self, reason, *, reserve=0):
         self._pending_event = None
         with self.timed("select_seconds"):
-            if self.at_turn_end:
-                keep = self._select_turn_budget(reason, reserve)
-            else:
-                keep = self._select(reason, next_step)
+            keep = self._select(reason, reserve)
         self._pending_event = self.events[-1]
         return keep
 
     def finish_turn(self, length, protected):
-        if self.at_turn_end:
-            return self.select_event("step")
-        self._pending_event = None
-        return None
+        return self.select_event("step")
 
     def next_boundary(self):
-        return self.next_event, self.first_eviction
+        return self.next_event
 
     def record_compaction(
         self,
@@ -258,12 +235,11 @@ class PaceKVPolicy(KVCompressionPolicy):
             full_bytes_after=full_bytes_after,
             recurrent_bytes=recurrent_bytes,
             freed_pages=freed_pages,
+            peak_full_bytes=max(peak_full_bytes, full_bytes),
         )
-        if self.at_turn_end:
-            event["peak_full_bytes"] = max(peak_full_bytes, full_bytes)
         self._pending_event = None
 
-    def _select_turn_budget(self, reason, reserve):
+    def _select(self, reason, reserve):
         # n is lifetime nonfixed input; k counts only surviving nonfixed slots.
         length = len(self.positions)
         n = self.logical - self.fixed_count
@@ -278,7 +254,7 @@ class PaceKVPolicy(KVCompressionPolicy):
             # page is evictable. Fixed messages and the recent window survive.
             remove = min(k - recent, max(excess, self.block_size, reserve))
         else:
-            raise ValueError(f"unexpected turn budget event: {reason}")
+            raise ValueError(f"unexpected PaceKV event: {reason}")
 
         keep = None
         measure_coverage = self.cfg.measure and self.cfg.ranking == "attention"
@@ -329,69 +305,6 @@ class PaceKVPolicy(KVCompressionPolicy):
             self.events[-1]["unobserved_old"] = unobserved
         if reason == "step":
             self.peak = retained
-        return keep
-
-    def _select(self, reason, next_step):
-        step = max(self.step, next_step or 0)
-        cutoff = step - self.cfg.window
-        original = {k: 0 for k in KINDS}
-        for (kind, owner), count in self.original.items():
-            if kind != "fixed" and owner < cutoff:
-                original[kind] += count
-        groups = {k: [] for k in KINDS}
-        protected = []
-        for slot, (_, kind, owner) in enumerate(self.positions):
-            if kind == "fixed" or owner >= cutoff:
-                protected.append(slot)
-            else:
-                groups[category(kind)].append(slot)
-        c = self.cfg
-        high = c.watermark(self.logical, len(protected))
-        resident = {k: len(v) for k, v in groups.items()}
-        # Fixed positions already have their full quota in the protected set.
-        ratios = {k: c.ratio(k, self.logical) for k in ("fixed", *KINDS)}
-        budget = max(0, high - c.headroom - len(protected))
-        # Step and early probes during warmup only become limiting at hard capacity.
-        if reason != "watermark" and self.logical <= c.warmup and not c.early:
-            budget = max(0, c.capacity - len(protected))
-        target, take = quotas(original, resident, ratios, budget)
-        length = len(self.positions)
-        keep = None
-        retained = len(protected) + sum(take.values())
-        if retained < length:
-            selected = [torch.tensor(protected, device=self.device, dtype=torch.long)]
-            for k, indices in groups.items():
-                if take[k] == 0:
-                    continue
-                ids = torch.tensor(indices[::-1], device=self.device)
-                if c.ranking == "attention" and take[k] < len(ids):
-                    order = torch.argsort(self.mean[ids], stable=True, descending=True)
-                    ids = ids[order[: take[k]]]
-                selected.append(ids[: take[k]])
-            keep = torch.cat(selected).sort().values.expand(self.layers, -1)
-            if self.first_eviction is None:
-                self.first_eviction = self.logical
-        next_limit = c.capacity if c.trigger == "step" else high
-        self.next_event = self.logical + next_limit - retained
-        self.events.append(
-            dict(
-                reason=reason,
-                logical=self.logical,
-                step=step,
-                protected=len(protected),
-                original=original,
-                resident=resident,
-                target_ratio=ratios,
-                target=target,
-                kept=take,
-                before=length,
-                after=retained,
-                peak=self.peak,
-                queries=self.sampled,
-                next_event=self.next_event,
-            )
-        )
-        self.peak = retained
         return keep
 
     def apply_keep(self, keep):

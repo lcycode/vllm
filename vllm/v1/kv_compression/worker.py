@@ -182,10 +182,6 @@ class CompressionRunner:
                         )
                     ]
                     full_bytes = sum(allocation[g] for g in self.full_groups)
-                    if getattr(self, "page_trace", None) is not None:
-                        point = (start + n, full_bytes, sum(allocation) - full_bytes)
-                        if not self.page_trace or self.page_trace[-1][1:] != point[1:]:
-                            self.page_trace.append(point)
                     state.peak_full_bytes = max(state.peak_full_bytes, full_bytes)
                     state.turn_peak_full_bytes = max(
                         state.turn_peak_full_bytes, full_bytes
@@ -299,9 +295,8 @@ class CompressionRunner:
             )
 
     def after_forward(self, logits):
-        for state, _, _, length in self.query_rows:
+        for state, *_ in self.query_rows:
             state.policy.end_query()
-            state.policy.check_boundary(length, state.protected)
         for state, row in self.logit_rows:
             state.policy.record_logits(logits[row])
         self.query_rows.clear()
@@ -380,8 +375,6 @@ class CompressionRunner:
             freed_pages=freed,
             peak_full_bytes=max(state.turn_peak_full_bytes, full),
         )
-        if getattr(self, "page_trace", None) is not None:
-            self.page_trace.append((seen, full_after, recurrent))
         return retained
 
     def compact_active(self, requests):
@@ -393,13 +386,8 @@ class CompressionRunner:
                 length = seen - state.evicted
                 counts = self.page_counts(req_id)
                 if event:
-                    reason, step, *reserve = event
-                    if reserve:
-                        keep = state.policy.select_event(
-                            reason, step, reserve=reserve[0]
-                        )
-                    else:
-                        keep = state.policy.select_event(reason, step)
+                    reason, reserve = event
+                    keep = state.policy.select_event(reason, reserve=reserve)
                     retained = self.compact_event(state, seen, tables, counts, keep)
                 else:
                     assert state.pending_keep is not None
@@ -413,9 +401,8 @@ class CompressionRunner:
                     # step; stale table entries beyond it are never gathered.
                     self.runner.block_tables.num_blocks.np[gid, index] = used
                 state.evicted = seen - retained
-                next_event, first_eviction = state.policy.next_boundary()
                 retained_by_id[req_id] = (
-                    (retained, next_event, first_eviction) if event else retained
+                    (retained, state.policy.next_boundary()) if event else retained
                 )
             except Exception:
                 logger.exception("Failed to compact active request %s", req_id)
@@ -427,15 +414,11 @@ class CompressionRunner:
         torch.cuda.synchronize(self.runner.device)
         return retained_by_id
 
-    def park(self, req_id, handle, seen, tables, unforwarded_token_id=None):
+    def park(self, req_id, handle, seen, tables):
         state = self.active[req_id]
         length = seen - state.evicted
         result = None
         try:
-            if unforwarded_token_id is not None:
-                state.policy.check_boundary(
-                    length, state.protected, unforwarded_token_id=unforwarded_token_id
-                )
             keep = state.policy.finish_turn(length, state.protected)
             counts = self.page_counts(req_id)
             retained = self.compact_event(state, seen, tables, counts, keep)
@@ -447,7 +430,7 @@ class CompressionRunner:
             if "events" in stats:
                 stats["events"] = len(stats["events"])
                 stats.pop("session_starts", None)
-            result = length, retained, stats, *state.policy.next_boundary()
+            result = length, retained, stats, state.policy.next_boundary()
         except Exception:
             # A copy can fail after some layers have moved. Retire this session
             # and let the scheduler finish the request through its native free().
@@ -499,9 +482,9 @@ def compact_active(worker, requests):
 
 
 @torch.inference_mode()
-def park_session(worker, req_id, handle, seen, tables, unforwarded_token_id=None):
+def park_session(worker, req_id, handle, seen, tables):
     return worker.model_runner.kv_compression.park(
-        req_id, handle, seen, tables, unforwarded_token_id
+        req_id, handle, seen, tables
     )
 
 
@@ -514,7 +497,7 @@ def reclaim_parked(worker, handle, seen, tables, counts, reason, reserve):
         keep = state.policy.select_event(reason, reserve=reserve)
         retained = adapter.compact_event(state, seen, tables, counts, keep)
         state.evicted = seen - retained
-        return retained, *state.policy.next_boundary()
+        return retained, state.policy.next_boundary()
     except Exception:
         logger.exception("Failed to compact parked KV session %s", handle)
         return None

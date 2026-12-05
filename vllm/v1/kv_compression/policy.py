@@ -67,18 +67,14 @@ class KVCompressionPolicy:
         """Set allocator granularity and the engine's logical context limit."""
 
     def scheduling(self) -> ScheduleOptions | None:
-        """Return forward-limit settings, or None for sample-driven selection.
+        """Return the session capacity, or None for sample-driven selection.
 
         ScheduleOptions is a public scheduler contract, not private policy
-        configuration. Its required trigger/capacity/early fields describe when
-        to stop a forward; capacity counts resident tokens, including protected
-        tokens. watermark additionally needs initial and window; step needs
-        window; turn_end uses early=False. Optional warmup records the legacy
-        full-retention threshold. Policies own budget formulas and selection.
-
-        Implementations must return valid positive limits and all fields needed
-        by their trigger. TypedDict describes this obligation without adding
-        runtime validation for third-party policy implementations.
+        configuration. capacity counts resident tokens, including protected
+        tokens; the scheduler stops a forward where a session reaches it.
+        Policies own budget formulas and selection. Implementations must
+        return a valid positive capacity; TypedDict describes this obligation
+        without adding runtime validation for third-party policies.
         """
         return None
 
@@ -127,15 +123,6 @@ class KVCompressionPolicy:
     def end_query(self) -> None:
         """Finish an observed decode token after all layers have run."""
 
-    def check_boundary(
-        self, length: int, protected: int, *, unforwarded_token_id: int | None = None
-    ) -> None:
-        """Check for a boundary after end_query(), or on a final sample without KV.
-
-        length counts resident slots. The final sample has no attention row and
-        is excluded from length and from the reusable prefix.
-        """
-
     def record_logits(self, logits: torch.Tensor) -> None:
         pass
 
@@ -151,14 +138,10 @@ class KVCompressionPolicy:
         """Sorted resident indices [full layers, retained tokens], or None."""
         return None
 
-    def select_event(
-        self, reason: str, next_step: int | None = None, *, reserve: int = 0
-    ) -> torch.Tensor | None:
+    def select_event(self, reason: str, *, reserve: int = 0) -> torch.Tensor | None:
         """Select survivors at a scheduler boundary or under page-pool pressure.
 
-        Standard reasons are watermark, step, early, capacity, and pool_pressure.
-        next_step identifies a known prompt step transition without rewinding
-        the policy's logical history.
+        Standard reasons are step, capacity, and pool_pressure.
 
         reserve is required headroom in resident tokens. Protected positions
         still survive when the requested headroom cannot be obtained. None
@@ -170,14 +153,13 @@ class KVCompressionPolicy:
     def apply_keep(self, keep: torch.Tensor) -> None:
         """Remap policy state to the same resident indices as the engine."""
 
-    def next_boundary(self) -> tuple[int | None, int | None]:
-        """Return the next logical exclusive boundary and first eviction position.
+    def next_boundary(self) -> int | None:
+        """Return the next logical exclusive capacity boundary.
 
-        A None boundary leaves the scheduler's known limit unchanged; None in
-        the second field means no eviction yet. Callers need not know the
-        policy's budget or event-storage format.
+        None leaves the scheduler's known limit unchanged. Callers need not
+        know the policy's budget or event-storage format.
         """
-        return None, None
+        return None
 
     def record_compaction(
         self,

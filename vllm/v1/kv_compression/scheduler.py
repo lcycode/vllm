@@ -153,8 +153,6 @@ class SessionCacheManager(KVCacheManager):
             return super().get_computed_blocks(request, max_cache_hit_length)
 
         if snap.limit is not None and snap.limit.next_event <= seen:
-            if snap.limit.options["trigger"] != "turn_end":
-                return super().get_computed_blocks(request, max_cache_hit_length)
             # The previous turn could finish exactly at capacity without any
             # pending append. Only this matching suffix now requires headroom.
             if self.reclaim_snapshot(snap, "capacity", 1) is None:
@@ -205,19 +203,10 @@ class SessionCacheManager(KVCacheManager):
             return None
         req_id = request.request_id
         if req_id not in self.limits:
-            config = self.schedule_options
-            initial = (
-                config["initial"]
-                if config["trigger"] == "watermark"
-                else config["capacity"]
-            )
-            early = config["early"]
+            boundary = self.schedule_options["capacity"]
             if req_id in self.claimed:
-                prior = self.claimed[req_id][1].limit
-                initial, early = prior.next_event, prior.early
-            self.limits[req_id] = ForwardLimit(
-                config, initial, early, layout_for(request)
-            )
+                boundary = self.claimed[req_id][1].limit.next_event
+            self.limits[req_id] = ForwardLimit(boundary, layout_for(request))
         return self.limits[req_id]
 
     def allocate_slots(self, request, num_new_tokens, *args, **kwargs):
@@ -225,7 +214,7 @@ class SessionCacheManager(KVCacheManager):
         if req_id in self.needs_rebuild:
             return None
         if self.forward_limit(request) is not None:
-            # Progressive policies reclaim between chunks. v0.34 folds its
+            # Capacity-limited policies reclaim between chunks. v0.34 folds its
             # whole-prompt admission gate into allocate_slots; only the actual
             # forward must fit for these requests.
             kwargs["full_sequence_must_fit"] = False
@@ -234,7 +223,7 @@ class SessionCacheManager(KVCacheManager):
             if self.evict_oldest():
                 continue
             limit = self.limits.get(req_id)
-            if limit is None or limit.options["trigger"] != "turn_end":
+            if limit is None:
                 break
             # The native pool actually refused the forward. Concurrent requests
             # can cause this before the per-session hard capacity is reached.
@@ -249,7 +238,7 @@ class SessionCacheManager(KVCacheManager):
                 succeeded = not self.compact_active(
                     [req_id],
                     {req_id: request},
-                    {req_id: ("pool_pressure", None, num_new_tokens)},
+                    {req_id: ("pool_pressure", num_new_tokens)},
                 )
             else:
                 break
@@ -366,13 +355,11 @@ class SessionCacheManager(KVCacheManager):
             args=(snap.handle, seen, tables, counts, reason, reserve),
         )
         if result is not None:
-            retained, next_event, first_eviction = result
+            retained, next_event = result
             self.release_tail(snap.blocks, retained)
             snap.retained = retained
             if next_event is not None:
                 snap.limit.next_event = next_event
-            if first_eviction is not None:
-                snap.limit.early = False
             return retained
         return None
 
@@ -395,11 +382,9 @@ class SessionCacheManager(KVCacheManager):
                 failed.append(req_id)
                 continue
             if isinstance(retained, (tuple, list)):
-                retained, limit, first = retained
+                retained, limit = retained
                 if limit is not None:
                     self.limits[req_id].next_event = limit
-                if first is not None:
-                    self.limits[req_id].early = False
             blocks = [m.req_to_blocks[req_id] for m in self.managers]
             freed = self.release_tail(blocks, retained)
             logger.info(
@@ -434,23 +419,17 @@ class SessionCacheManager(KVCacheManager):
         blocks = [manager.req_to_blocks[req_id] for manager in self.managers]
         tables = self.compression_tables(req_id, seen)
         handle = next(self.handles)
-        last_sample = (
-            request.all_token_ids[seen] if request.num_tokens == seen + 1 else None
-        )
         (result,) = self.rpc(
-            worker.park_session, args=(req_id, handle, seen, tables, last_sample)
+            worker.park_session, args=(req_id, handle, seen, tables)
         )
         if result is None:
             del self.active[req_id]
             return
-        before, retained, stats, next_event, first_eviction = result
+        before, retained, stats, next_event = result
         freed = self.release_tail(blocks, retained)
         limit = self.limits.get(req_id)
-        if limit:
-            if next_event is not None:
-                limit.next_event = next_event
-            if first_eviction is not None:
-                limit.early = False
+        if limit and next_event is not None:
+            limit.next_event = next_event
         # Transfer ownership out of the completed request before native free().
         # Recurrent pages follow the session intact, including their logical layout.
         for manager in self.managers:
@@ -572,22 +551,16 @@ class CompressionScheduler(Scheduler):
     def update_from_output(self, scheduler_output, model_runner_output):
         failures = []
         cache = self.kv_cache_manager
-        events = {}
         capacity_events = {}
         for req_id in scheduler_output.num_scheduled_tokens:
             limit = cache.limits.get(req_id)
             if limit and req_id in self.requests:
-                end = self.requests[req_id].num_computed_tokens
-                reason = limit.reason(end)
+                reason = limit.reason(self.requests[req_id].num_computed_tokens)
                 if reason:
-                    if limit.options["trigger"] == "turn_end":
-                        capacity_events[req_id] = (reason, None)
-                    else:
-                        events[req_id] = (reason, limit.transitions.get(end))
-        req_ids = list(model_runner_output.kv_compression_req_ids or []) + list(events)
-        if req_ids:
-            # Process the boundary before native stop handling can park a snapshot.
-            failed = cache.compact_active(req_ids, self.requests, events)
+                    capacity_events[req_id] = (reason, 0)
+        if req_ids := model_runner_output.kv_compression_req_ids:
+            # Apply sampled decisions before native stop handling can park a snapshot.
+            failed = cache.compact_active(req_ids, self.requests)
             if failed:
                 failures = self.finish_requests(failed, RequestStatus.FINISHED_ERROR)
         outputs = super().update_from_output(scheduler_output, model_runner_output)
@@ -603,7 +576,7 @@ class CompressionScheduler(Scheduler):
                 )
         exhausted = [
             req_id
-            for req_id in (*events, *capacity_events)
+            for req_id in capacity_events
             if req_id in self.requests
             and req_id in cache.limits
             and cache.limits[req_id].next_event

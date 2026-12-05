@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright (c) 2026 Maurya Panchal
-"""ActKV Algorithm 2: confidence-driven adaptive budget allocation (+ an optional shrink
-extension).
-"""
+"""ActKV Algorithm 2: confidence-driven adaptive budget allocation."""
 
 from __future__ import annotations
 
@@ -78,7 +76,6 @@ class ConfidenceBudget:
         self.tl: list[float] = []
         self.history = [self.budget]
         self.slopes: list[float] = []
-        self._rising = 0
 
     @property
     def current(self) -> int:
@@ -99,13 +96,5 @@ class ConfidenceBudget:
         self.slopes.append(a)
         if a < 0:
             self.budget = min(int(self.budget * c.scale_up), c.upper)
-            self._rising = 0
-        elif c.bidirectional and a > c.shrink_slope:
-            self._rising += 1
-            if self._rising >= c.shrink_patience:
-                self.budget = max(int(self.budget / c.scale_down), c.lower)
-                self._rising = 0
-        else:
-            self._rising = 0
         self.history.append(self.budget)
         return self.budget

@@ -10,11 +10,11 @@ requires validating its page ownership and observation lifecycle first.
 
 | Module | Knowledge it owns |
 | --- | --- |
-| `policy.py`, `methods/` | Which queries to observe, scores, budgets, survivor selection, and policy diagnostics. ActKV owns action-region decisions; PaceKV owns logical-history and progressive retention rules. |
+| `policy.py`, `methods/` | Which queries to observe, scores, budgets, survivor selection, and policy diagnostics. ActKV owns action-region decisions; PaceKV owns logical-history and turn-end budget rules. |
 | `worker.py` | Runner data layout, logical-to-resident addressing, observation delivery, physical compaction, and device completion before page reuse. |
 | `attention.py` | Obtaining Q and LSE from the same attention operation only when an observer is active. |
 | `scheduler.py`, `allocator.py`, `schedule.py` | Allocation limits, active/idle page ownership, exact-prefix continuation, and reclamation under pressure. |
-| `pages.py`, `kernels/`, `paged_reference.py` | Physical cache access and tensor operations, with reference implementations. |
+| `pages.py`, `kernels/` | Physical cache access and tensor operations, with reference implementations. |
 | `inputs.py`, `markers.py` | Validating request metadata and labeling the prompt actually rendered by vLLM. |
 
 Keep upstream edits at the lifecycle points that supply these modules with
@@ -94,29 +94,26 @@ its class import path in server configuration. Keep scoring and selection in
 class for each callback or mode when one policy can hide the decision.
 
 The public scheduler protocol is the `ScheduleOptions` TypedDict in
-`schedule.py`, returned by `scheduling()`. Every record requires `trigger`,
-`capacity`, and `early`; its supported shapes are:
+`schedule.py`, returned by `scheduling()`:
 
 | Setting | Current meaning |
 | --- | --- |
 | `None` | Sample-driven selection, used by ActKV. |
-| `trigger="turn_end"`, `capacity`, `early=False` | PaceKV turn-end decisions; capacity and pool pressure may require earlier reclamation. |
-| `trigger="watermark"` or `"step"`, `initial`, `capacity`, `early`, `window`, `warmup` | Legacy progressive scheduling. `initial` is the first watermark; `window` protects recent steps; `early` permits checks once old history becomes eligible. |
+| `capacity` | PaceKV turn-end decisions; the session capacity and pool pressure may require earlier reclamation. |
 
 Lengths and capacity use token positions, while page counts describe physical
 allocations. Built-in policies validate their configuration before returning
 this record. TypedDict provides field/type declarations without runtime
-validation of third-party implementations; a custom policy must supply the
-fields required by its trigger and valid positive limits. Supported
-`select_event` reasons are `watermark`, `step`, `early`, `capacity`, and
+validation of third-party implementations; a custom policy must supply a valid
+positive capacity. Supported `select_event` reasons are `step`, `capacity`, and
 `pool_pressure`. A selection that preserves all tokens does not promise that the
 next allocation will fit.
 
 Changing this public scheduling contract can require scheduler changes. Changing
-scores, retention budgets, or the next boundary within an existing trigger does
-not: active compaction, parked-session reclamation, and turn completion all carry
-the policy's `next_boundary()` result back to the scheduler. The scheduler does
-not recompute the policy's budget formula.
+scores, retention budgets, or the next boundary does not: active compaction,
+parked-session reclamation, and turn completion all carry the policy's
+`next_boundary()` result back to the scheduler. The scheduler does not
+recompute the policy's budget formula.
 
 ## Reviewing the upstream diff
 
@@ -148,46 +145,23 @@ The v0.34.0 port uses these eight upstream handoffs:
 | `v1/outputs.py` | Carry request IDs selected for synchronous compaction. | Field defaults to `None`. |
 
 Responses/Messages conversion, DP routing, native request objects, and output
-processing retain upstream implementations. HTTP timing remains opt-in middleware;
-the old per-request/output-processor trace hooks are not part of this port.
+processing retain upstream implementations. SWE-specific HTTP tracing is not part
+of the compression backend.
 
-## Design assessment
+## Compaction implementations
 
-The pre-migration design scored **5/10 (four of eight diagnostics)**: modules had
-coherent purposes and substantial implementations, but the declared policy API
-omitted lifecycle methods, and worker code depended on PaceKV event dictionaries
-and scheduling fields. This migration makes that contract explicit and moves
-diagnostic storage behind policy methods.
+Serving uses `pages.compact_layer` for ordered survivor movement. The standalone
+Triton compaction kernel remains covered by direct plan/copy tests while its
+performance is evaluated against the serving path. The separate simulated paged
+cache and its benchmark were removed; they were not used by serving.
 
-The current assessment of these module boundaries is **10/10 (eight of eight
-diagnostics)**. This is a scoped source-level design review. It does not rate the
-whole vLLM fork, establish runtime correctness, or predict performance. No failed
-rows remain in this review: the earlier implicit scheduling protocol is now
-declared and documented, and park/reclaim receipts carry policy-owned boundaries
-instead of making the scheduler repeat capacity arithmetic.
-
-| Diagnostic | Current result | Evidence or change needed |
-| --- | --- | --- |
-| One-sentence module purpose | Pass | Policies own retention rules; worker owns runner layout and movement; scheduler owns allocation and session ownership. Keep these responsibilities when adding features. |
-| Interface simpler than implementation | Pass | Policies provide observations and survivor indices; callers reuse addressing, movement, and session handling. Avoid a new pass-through class for each callback. |
-| Implementation can change independently | Pass | Worker reads policy methods rather than event/budget fields. Scheduler consumes the public `ScheduleOptions` contract and policy-owned next boundaries from all compaction paths; it no longer duplicates the capacity formula. |
-| Interface comments capture abstraction | Pass | `policy.py` and `ScheduleOptions` document position spaces, final samples, conditional schedule fields, event reasons, compaction receipts, and allocation failure semantics. Custom policies remain responsible for honoring this typed contract. |
-| Design discussed during review | Pass | The upstream-hunk review above explicitly checks lifecycle necessity, disabled behavior, complexity, and caller changes. Apply those checks to subsequent reviews. |
-| Each module hides a decision | Pass | Score/budget state is inside methods; native request-state slots and cache views are inside worker; page ownership is inside scheduler/allocator. |
-| Newcomers can see boundaries | Pass | The module map, lifecycle, protocol reference, and worked continuation example describe the boundary without requiring a full implementation read. |
-| Design improvement receives time | Pass for this change | Explicit lifecycle methods, receipt regression tests, and this architecture guide are substantive design work. The exact time percentage was not measured; future migrations must include the same review effort. |
-
-To retain this score, a policy change that alters a budget or supported trigger's
-next limit must remain inside its method implementation. A new trigger is an
-intentional public-contract change and should be reviewed as such. Keep the
-existing selection, protection, exact-resume, page-reuse, and default-path checks.
-No generic plugin framework or hierarchy of callback classes is needed for the
-current methods. Hardware and API validation remain separate completion criteria
-below; the design score does not waive them.
+ActKV implements the paper's growing confidence budget; the bidirectional shrink
+extension has been removed. Offline clients can read parked-session statistics
+through `SnapshotStatsWorkerExtension.actkv_snapshot_stats`.
 
 ## Validation
 
-Observed on 2026-12-04, from the parent repository:
+Historical validation on 2026-12-04, before the dead-code cleanup:
 
 | Check | Result |
 | --- | --- |

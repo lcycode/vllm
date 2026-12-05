@@ -262,22 +262,6 @@ def http_server(tmp_path, monkeypatch, request):
             "policy": "vllm.v1.kv_compression.policy.KVCompressionPolicy"
         }
     }
-    if getattr(request, "param", None) == "progressive":
-        config.additional_config = {
-            "kv_compression": {
-                "policy": "pacekv",
-                "options": dict(
-                    warmup=0,
-                    initial_watermark=40,
-                    capacity=384,
-                    growth=0,
-                    headroom=16,
-                    window=0,
-                    ranking="recency",
-                    fixed_ratio=0.8,
-                ),
-            }
-        }
     if getattr(request, "param", None) == "turn_budget":
         config.additional_config = {
             "kv_compression": {
@@ -558,52 +542,7 @@ def test_native_tool_turns_resume_only_their_own_session(http_server):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("http_server", ["progressive"], indirect=True)
-def test_progressive_http_tool_turns(http_server):
-    app, engine, args = http_server
-
-    async def run():
-        await init_app_state(engine, app.state, args, ("generate",))
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as http:
-            client = AsyncOpenAI(
-                base_url="http://test/v1",
-                api_key="local",
-                http_client=http,
-                max_retries=0,
-            )
-            await replay_chat(client, "p", "green" + " log" * 28)
-            await replay_responses(client, "responses-p")
-            await replay_chat(client, observation="green" + " log" * 28)
-
-    asyncio.run(run())
-    assert len(engine.requests) == 6
-    anonymous = engine.requests[-1]
-    assert engine.cache_hits[anonymous.request_id] == 0
-    assert engine.peak_evicted[anonymous.request_id] > 0
-    assert len(engine.adapter.parked) == 2 and not engine.adapter.active
-    for req in engine.requests[1:4:2]:
-        spans = req.sampling_params.extra_args["kv_prompt_spans"]
-        assert {"fixed", "reasoning", "tool_call", "tool_result"} <= {
-            s[1] for s in spans
-        }
-        assert engine.cache_hits[req.request_id] > 0
-    for state in engine.adapter.parked.values():
-        events = state.policy.events
-        assert events[0]["logical"] == 40
-        assert state.policy.first_eviction is not None
-        assert state.policy.session_starts[-1]["cause"] == "resume"
-    long_request = engine.requests[1]
-    chunks = [
-        end
-        for rid, end, n in engine.forwarded
-        if rid == long_request.request_id and end <= long_request.num_prompt_tokens
-    ]
-    assert len(chunks) >= 3
-
-
-@pytest.mark.parametrize("http_server", ["progressive"], indirect=True)
+@pytest.mark.parametrize("http_server", ["turn_budget"], indirect=True)
 def test_react_session_reuses_only_matching_marker_profiles(http_server):
     app, engine, args = http_server
     # The fixture's tool parser uses Qwen markers. Change how the policy labels
@@ -658,6 +597,11 @@ def test_turn_end_budget_through_http_and_exact_prefix_resume(http_server):
 
     asyncio.run(run())
     for first, second in zip(engine.requests[::2], engine.requests[1::2]):
+        # Labels come from the real chat template, including earlier turns.
+        spans = second.sampling_params.extra_args["kv_prompt_spans"]
+        assert {"fixed", "reasoning", "tool_call", "tool_result"} <= {
+            s[1] for s in spans
+        }
         snapshot = engine.scheduler.kv_cache_manager.idle[session_key(second)]
         state = engine.adapter.parked[snapshot.handle]
         previous, current = state.policy.events
@@ -684,7 +628,7 @@ def test_turn_end_budget_through_http_and_exact_prefix_resume(http_server):
         assert state.released_pages == previous["freed_pages"] + current["freed_pages"]
 
 
-@pytest.mark.parametrize("http_server", ["progressive", "turn_budget"], indirect=True)
+@pytest.mark.parametrize("http_server", ["turn_budget"], indirect=True)
 def test_capacity_during_prefill_terminates_only_that_request(http_server):
     from vllm import SamplingParams
     from vllm.v1.engine import FinishReason

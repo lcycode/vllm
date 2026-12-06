@@ -30,10 +30,32 @@ def prepare_compression_input(config, params, inputs):
 async def label_rendered_prompt(
     label, renderer, engine_input, conversation, chat_params, request
 ):
-    from vllm.renderers.hf import safe_apply_chat_template
+    from vllm.renderers.hf import (
+        _consolidate_system_messages,
+        _convert_developer_to_system,
+        _detect_developer_role_support,
+        resolve_chat_template,
+        safe_apply_chat_template,
+    )
 
     tokenizer = renderer.get_tokenizer()
     kwargs = chat_params.get_apply_chat_template_kwargs()
+    template = resolve_chat_template(
+        tokenizer,
+        chat_template=kwargs.get("chat_template"),
+        tools=kwargs.get("tools"),
+        model_config=renderer.config.model_config,
+    )
+    if (
+        template is not None
+        and any(m["role"] == "developer" for m in conversation)
+        and not _detect_developer_role_support(template)
+    ):
+        # The native renderer hoists these messages into the leading system
+        # message. Label that same order before rendering individual prefixes.
+        conversation = _consolidate_system_messages(
+            _convert_developer_to_system(conversation)
+        )
 
     def render(history, generation):
         options = dict(kwargs, tokenize=False)
@@ -57,3 +79,7 @@ async def label_rendered_prompt(
         **(getattr(request, "vllm_xargs", None) or {}),
         "kv_prompt_spans": engine_input["kv_prompt_spans"],
     }
+    # Responses clients such as Codex already send a stable native cache key.
+    # Only compression consumes it; no client-side policy metadata is needed.
+    if identity := getattr(request, "prompt_cache_key", None):
+        request.vllm_xargs.setdefault("kv_session", identity)

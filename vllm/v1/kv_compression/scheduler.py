@@ -42,7 +42,7 @@ def session_key(req: Request) -> SessionKey | None:
     if req.sampling_params is None:
         return None
     extra = req.sampling_params.extra_args or {}
-    identity = extra.get("kv_session")
+    identity = extra.get("kv_session") or req.session_id
     if not isinstance(identity, str) or not identity:
         return None
     markers = request_markers(extra)

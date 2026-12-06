@@ -70,7 +70,8 @@ class ScriptedEngine:
     errored = False
     io_processor = None
 
-    def __init__(self, config, monkeypatch):
+    def __init__(self, config, monkeypatch, *, generation_error=False):
+        self.generation_error = generation_error
         self.vllm_config = config
         self.model_config = config.model_config
         self.renderer = renderer_from_config(config)
@@ -127,11 +128,19 @@ class ScriptedEngine:
         return "default"
 
     async def generate(self, prompt, sampling_params, request_id, **kwargs):
+        if self.generation_error:
+            from vllm.exceptions import GenerationError
+
+            raise GenerationError("capacity exhausted")
         # The asynchronous engine consumes a stream in a different task from
         # the HTTP route. Interleave requests before reading the context.
         await asyncio.sleep(0)
         core = self.input_processor.process_inputs(
-            request_id, prompt, sampling_params, ("generate",)
+            request_id,
+            prompt,
+            sampling_params,
+            ("generate",),
+            session_id=kwargs.get("session_id"),
         )
         # AsyncLLM applies request-local parser state after input processing.
         for name in ("reasoning_ended", "reasoning_parser_kwargs"):
@@ -231,11 +240,18 @@ def http_server(tmp_path, monkeypatch, request):
     raw = Tokenizer(models.BPE({s: i for i, s in enumerate(alphabet)}, []))
     raw.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     raw.decoder = decoders.ByteLevel()
+    template = TEMPLATE
+    if getattr(request, "param", None) == "turn_budget_requires_user":
+        template = (
+            "{% if not messages | selectattr('role', 'equalto', 'user') | list %}"
+            "{{ raise_exception('No user query found in messages.') }}"
+            "{% endif %}" + template
+        )
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=raw,
         eos_token="<eos>",
         additional_special_tokens=markers,
-        chat_template=TEMPLATE,
+        chat_template=template,
     )
     tokenizer.save_pretrained(tmp_path)
     Qwen3Config(
@@ -262,7 +278,7 @@ def http_server(tmp_path, monkeypatch, request):
             "policy": "vllm.v1.kv_compression.policy.KVCompressionPolicy"
         }
     }
-    if getattr(request, "param", None) == "turn_budget":
+    if getattr(request, "param", None) in {"turn_budget", "turn_budget_requires_user"}:
         config.additional_config = {
             "kv_compression": {
                 "policy": "pacekv",
@@ -273,9 +289,15 @@ def http_server(tmp_path, monkeypatch, request):
                 },
             }
         }
-    if getattr(request, "param", None) == "disabled":
+    if getattr(request, "param", None) in {"disabled", "disabled_generation_error"}:
         config.additional_config = {}
-    engine = ScriptedEngine(config, monkeypatch)
+    engine = ScriptedEngine(
+        config,
+        monkeypatch,
+        generation_error=str(getattr(request, "param", "")).endswith(
+            "generation_error"
+        ),
+    )
     args = make_arg_parser(FlexibleArgumentParser()).parse_args(
         [
             "--model",
@@ -293,7 +315,9 @@ def http_server(tmp_path, monkeypatch, request):
     return app, engine, args
 
 
-async def replay_responses(client, name, *, match=True, store=True, carry_call=True):
+async def replay_responses(
+    client, name, *, match=True, store=True, carry_call=True, native_key=False
+):
     user = {"role": "user", "content": f"check {name}"}
     opts = {
         "model": "agent",
@@ -302,6 +326,10 @@ async def replay_responses(client, name, *, match=True, store=True, carry_call=T
         "extra_body": {"vllm_xargs": {"kv_session": name}},
     }
     first_body = {"vllm_xargs": {"kv_session": name, "kv_protected_tokens": 1}}
+    if native_key:
+        opts["prompt_cache_key"] = name
+        opts["extra_body"] = {}
+        first_body = {"vllm_xargs": {"kv_protected_tokens": 1}}
     stream = await client.responses.create(
         input=[user], stream=True, **{**opts, "extra_body": first_body}
     )
@@ -342,12 +370,19 @@ async def replay_responses(client, name, *, match=True, store=True, carry_call=T
 
 
 async def replay_chat(
-    client, session=None, observation="green", markers=None, next_markers=None
+    client,
+    session=None,
+    observation="green",
+    markers=None,
+    next_markers=None,
+    system=None,
 ):
     user = {
         "role": "user",
         "content": "check session" if session else "check anonymous",
     }
+    initial = [{"role": "system", "content": system}] if system else []
+    initial.append(user)
     opts = {
         "model": "agent",
         "tools": [{"type": "function", "function": {**TOOL, "strict": True}}],
@@ -357,7 +392,7 @@ async def replay_chat(
     if markers:
         first_args["kv_markers"] = markers
     async with client.beta.chat.completions.stream(
-        messages=[user], extra_body={"vllm_xargs": first_args}, **opts
+        messages=initial, extra_body={"vllm_xargs": first_args}, **opts
     ) as stream:
         completion = await stream.get_final_completion()
     (call,) = completion.choices[0].message.tool_calls
@@ -366,7 +401,7 @@ async def replay_chat(
     second_args = {"kv_markers": next_markers or markers} if markers else {}
     second = await client.chat.completions.create(
         messages=[
-            user,
+            *initial,
             {"role": "assistant", "tool_calls": [call.to_dict()]},
             {"role": "tool", "tool_call_id": call.id, "content": observation},
         ],
@@ -494,6 +529,63 @@ def test_native_stored_tool_only_continuation_exposes_upstream_history_gap(http_
     assert (
         second.prompt_token_ids[: first.num_computed_tokens]
         != first.all_token_ids[: first.num_computed_tokens]
+    )
+
+
+@pytest.mark.parametrize("http_server", ["turn_budget"], indirect=True)
+@pytest.mark.parametrize("protocol", ["chat", "responses", "messages"])
+def test_native_session_identity_resumes_compressed_turn(http_server, protocol):
+    app, engine, args = http_server
+
+    async def run():
+        await init_app_state(engine, app.state, args, ("generate",))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            client = AsyncOpenAI(
+                base_url="http://test/v1",
+                api_key="local",
+                http_client=http,
+                default_headers={"X-Session-ID": "native-harbor"},
+            )
+            if protocol == "chat":
+                await replay_chat(client)
+            elif protocol == "responses":
+                await replay_responses(client, "native-cache-key", native_key=True)
+            else:
+                http.headers["X-Session-ID"] = "native-harbor"
+                await replay_messages(http)
+
+    asyncio.run(run())
+    first, second = engine.requests
+    identity = "native-cache-key" if protocol == "responses" else "native-harbor"
+    assert session_key(first) == session_key(second) == (None, identity)
+    assert engine.cache_hits[second.request_id] == first.num_computed_tokens > 0
+
+
+@pytest.mark.parametrize("http_server", ["turn_budget_requires_user"], indirect=True)
+def test_system_prefix_without_user_does_not_reject_valid_chat(http_server):
+    app, engine, args = http_server
+
+    async def run():
+        await init_app_state(engine, app.state, args, ("generate",))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            client = AsyncOpenAI(
+                base_url="http://test/v1", api_key="local", http_client=http
+            )
+            await replay_chat(client, "system-prefix", system="Follow the instructions")
+
+    asyncio.run(run())
+    first, second = engine.requests
+    assert engine.cache_hits[second.request_id] == first.num_computed_tokens > 0
+    fixed_end, kind, _ = first.sampling_params.extra_args["kv_prompt_spans"][0]
+    assert kind == "fixed"
+    assert (
+        engine.renderer.get_tokenizer()
+        .decode(first.prompt_token_ids[:fixed_end])
+        .startswith("system:Follow the instructions\nuser:")
     )
 
 
@@ -626,6 +718,75 @@ def test_turn_end_budget_through_http_and_exact_prefix_resume(http_server):
         assert snapshot.retained == current["after"]
         assert snapshot.limit.next_event == current["logical"] + 384 - snapshot.retained
         assert state.released_pages == previous["freed_pages"] + current["freed_pages"]
+
+
+@pytest.mark.parametrize("http_server", ["turn_budget"], indirect=True)
+def test_developer_reminder_keeps_long_history_evictable(http_server):
+    app, engine, args = http_server
+
+    async def run():
+        await init_app_state(engine, app.state, args, ("generate",))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            client = AsyncOpenAI(
+                base_url="http://test/v1", api_key="local", http_client=http
+            )
+            response = await client.responses.create(
+                model="agent",
+                input=[
+                    {"role": "user", "content": "plain turn"},
+                    {"role": "assistant", "content": " history" * 48},
+                    {"role": "developer", "content": "wrap up"},
+                ],
+                max_output_tokens=16,
+                prompt_cache_key="reminder",
+            )
+            assert response.status == "completed"
+            assert response.output_text == "all green"
+
+    asyncio.run(run())
+    (request,) = engine.requests
+    layout = request.sampling_params.extra_args["kv_prompt_spans"]
+    fixed = previous = 0
+    for end, kind, _ in layout:
+        if kind == "fixed":
+            fixed += end - previous
+        previous = end
+    assert fixed < 100 < len(request.prompt_token_ids)
+    assert engine.peak_evicted[request.request_id] > 0
+
+
+@pytest.mark.parametrize(
+    "http_server", ["generation_error", "disabled_generation_error"], indirect=True
+)
+def test_responses_generation_error_is_a_valid_stream_event(http_server):
+    app, engine, args = http_server
+
+    async def run():
+        await init_app_state(engine, app.state, args, ("generate",))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            response = await http.post(
+                "/v1/responses",
+                json={"model": "agent", "input": "hi", "stream": True},
+            )
+            response.raise_for_status()
+            events = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert [e["type"] for e in events] == [
+                "response.created",
+                "response.in_progress",
+                "error",
+            ]
+            assert events[-1]["message"] == "capacity exhausted"
+            assert events[-1]["sequence_number"] == 2
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("http_server", ["turn_budget"], indirect=True)

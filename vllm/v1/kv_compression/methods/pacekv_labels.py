@@ -7,6 +7,8 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 
+from vllm.exceptions import VLLMValidationError
+
 from ..markers import QWEN_MARKERS
 
 
@@ -51,7 +53,7 @@ def prompt_layout(tokenizer, ids, messages, render, markers=QWEN_MARKERS):
         previous_call = is_call
         try:
             prefix = render(messages[: i + 1], False)
-        except ValueError:
+        except (ValueError, VLLMValidationError):
             # Some templates can render the complete chat but require a user
             # message or all parallel tool results before a prefix is valid.
             ambiguous = True

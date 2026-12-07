@@ -16,11 +16,16 @@ from vllm.v1.request import Request, RequestStatus
 
 from . import compression_config, worker
 from .allocator import ResidentFullAttentionManager
+from .event_log import KVEventLog, resolve_event_log_path
 from .markers import MarkerProfile, request_markers
 from .schedule import ForwardLimit, layout_for
 
 logger = init_logger(__name__)
 SessionKey = tuple[str | None, str] | tuple[str | None, str, MarkerProfile]
+
+
+def _session_id(key: SessionKey | None) -> str | None:
+    return key[1] if key is not None else None
 
 
 def supports_compression(req: Request) -> bool:
@@ -93,18 +98,31 @@ class SessionCacheManager(KVCacheManager):
         self.claimed: dict[str, tuple[SessionKey, Snapshot]] = {}
         self.active: dict[str, tuple[SessionKey | None, int]] = {}
         self.needs_rebuild: set[str] = set()
+        self.prefix_misses: dict[str, tuple[int, int]] = {}
         self.handles = itertools.count()
+        self.event_log = KVEventLog(resolve_event_log_path(config))
 
-    def discard(self, snapshot):
+    def discard(
+        self, snapshot, *, reason: str = "discard", session_id: str | None = None
+    ):
+        freed_pages = sum(len(blocks) for blocks in snapshot.blocks)
         for blocks in snapshot.blocks:
             self.block_pool.free_blocks(reversed(blocks))
         self.rpc(worker.discard_parked, args=(snapshot.handle,))
+        self.event_log.emit(
+            "idle_evict",
+            session_id=session_id,
+            reason=reason,
+            logical_tokens=len(snapshot.tokens),
+            retained_tokens=snapshot.retained,
+            freed_pages=freed_pages,
+        )
 
-    def evict_oldest(self):
+    def evict_oldest(self, reason: str = "pool_pressure"):
         if not self.idle:
             return False
-        _, snapshot = self.idle.popitem(last=False)
-        self.discard(snapshot)
+        key, snapshot = self.idle.popitem(last=False)
+        self.discard(snapshot, reason=reason, session_id=_session_id(key))
         return True
 
     def protected_length(self, request: Request, default: int) -> int:
@@ -123,6 +141,7 @@ class SessionCacheManager(KVCacheManager):
     def get_computed_blocks(self, request, max_cache_hit_length=None):
         # Admission can be retried after a different branch parks a snapshot.
         self.limits.pop(request.request_id, None)
+        self.prefix_misses.pop(request.request_id, None)
         if not supports_compression(request):
             return super().get_computed_blocks(request, max_cache_hit_length)
         key = session_key(request)
@@ -144,6 +163,7 @@ class SessionCacheManager(KVCacheManager):
                 (i for i, (a, b) in enumerate(zip(snap.tokens, ids or ())) if a != b),
                 min(seen, len(ids or ())),
             )
+            self.prefix_misses[request.request_id] = (shared, seen)
             logger.info(
                 "KV session prefix miss for request %s: matched=%d snapshot=%d",
                 request.request_id,
@@ -155,8 +175,21 @@ class SessionCacheManager(KVCacheManager):
         if snap.limit is not None and snap.limit.next_event <= seen:
             # The previous turn could finish exactly at capacity without any
             # pending append. Only this matching suffix now requires headroom.
-            if self.reclaim_snapshot(snap, "capacity", 1) is None:
-                self.discard(self.idle.pop(key))
+            if (
+                self.reclaim_snapshot(
+                    snap,
+                    "capacity",
+                    1,
+                    session_id=_session_id(key),
+                    req_id=request.request_id,
+                )
+                is None
+            ):
+                self.discard(
+                    self.idle.pop(key),
+                    reason="capacity_failed",
+                    session_id=_session_id(key),
+                )
                 return super().get_computed_blocks(request, max_cache_hit_length)
             if snap.limit.next_event <= seen:
                 return super().get_computed_blocks(request, max_cache_hit_length)
@@ -228,8 +261,14 @@ class SessionCacheManager(KVCacheManager):
             # The native pool actually refused the forward. Concurrent requests
             # can cause this before the per-session hard capacity is reached.
             if req_id in self.claimed:
-                _, snap = self.claimed[req_id]
-                retained = self.reclaim_snapshot(snap, "pool_pressure", num_new_tokens)
+                key, snap = self.claimed[req_id]
+                retained = self.reclaim_snapshot(
+                    snap,
+                    "pool_pressure",
+                    num_new_tokens,
+                    session_id=_session_id(key),
+                    req_id=req_id,
+                )
                 succeeded = retained is not None
                 if succeeded:
                     limit.next_event = snap.limit.next_event
@@ -274,27 +313,33 @@ class SessionCacheManager(KVCacheManager):
                 protected = previous.protected
             protected = self.protected_length(req, protected)
             handle = None
+            reused = 0
+            resident_before = 0
             if claimed is not None:
                 _, snap = claimed
                 protected, handle = snap.protected, snap.handle
+                reused = len(snap.tokens)
+                resident_before = snap.retained
                 logger.info(
                     "KV session resumed %s: logical=%d resident=%d suffix=%d",
                     new.req_id,
-                    len(snap.tokens),
-                    snap.retained,
-                    req.num_prompt_tokens - len(snap.tokens),
+                    reused,
+                    resident_before,
+                    req.num_prompt_tokens - reused,
                 )
+            cause = (
+                "resume"
+                if claimed
+                else "prefix_miss"
+                if previous
+                else "cold_or_branch"
+            )
             limit = self.forward_limit(req)
-            prompt = None
-            if limit is not None:
-                cause = (
-                    "resume"
-                    if claimed
-                    else "prefix_miss"
-                    if previous
-                    else "cold_or_branch"
-                )
-                prompt = (limit.layout, req.num_prompt_tokens, cause)
+            prompt = (
+                (limit.layout, req.num_prompt_tokens, cause)
+                if limit is not None
+                else None
+            )
             markers = request_markers(req.sampling_params.extra_args)
             args = (
                 new.req_id,
@@ -306,6 +351,21 @@ class SessionCacheManager(KVCacheManager):
             )
             self.rpc(worker.start_session, args=args)
             self.active[new.req_id] = (key, protected)
+            miss = self.prefix_misses.pop(new.req_id, None)
+            start_fields = {
+                "req_id": new.req_id,
+                "session_id": _session_id(key),
+                "cause": cause,
+                "prompt_tokens": req.num_prompt_tokens,
+                "reused_tokens": reused,
+                "prefill_tokens": req.num_prompt_tokens - reused,
+                "resident_before": resident_before,
+                "protected_tokens": protected,
+            }
+            if miss is not None and claimed is None:
+                start_fields["prefix_matched"] = miss[0]
+                start_fields["snapshot_logical"] = miss[1]
+            self.event_log.emit("start", **start_fields)
         # Admission can fail after the prefix lookup, e.g. due to token or
         # page limits. Return its exclusive claim for retry or pressure eviction.
         for req_id, (key, snap) in self.claimed.items():
@@ -315,7 +375,9 @@ class SessionCacheManager(KVCacheManager):
             self.num_evicted_tokens.pop(req_id)
             if req_id in self.needs_rebuild:
                 self.needs_rebuild.remove(req_id)
-                self.discard(snap)
+                self.discard(
+                    snap, reason="rebuild_failed", session_id=_session_id(key)
+                )
             else:
                 self.idle[key] = snap
             self.limits.pop(req_id, None)
@@ -346,8 +408,11 @@ class SessionCacheManager(KVCacheManager):
             freed += len(tail)
         return freed
 
-    def reclaim_snapshot(self, snap, reason, reserve):
+    def reclaim_snapshot(
+        self, snap, reason, reserve, *, session_id: str | None = None, req_id=None
+    ):
         seen = len(snap.tokens)
+        before = snap.retained
         tables = {g: [b.block_id for b in snap.blocks[g]] for g in self.full_groups}
         counts = [len(group) for group in snap.blocks]
         (result,) = self.rpc(
@@ -355,11 +420,21 @@ class SessionCacheManager(KVCacheManager):
             args=(snap.handle, seen, tables, counts, reason, reserve),
         )
         if result is not None:
-            retained, next_event = result
+            retained, next_event, metrics = result
             self.release_tail(snap.blocks, retained)
             snap.retained = retained
             if next_event is not None:
                 snap.limit.next_event = next_event
+            self.event_log.emit(
+                "compact",
+                req_id=req_id,
+                session_id=session_id,
+                reason=reason,
+                logical_tokens=seen,
+                resident_before=before,
+                resident_after=retained,
+                **metrics,
+            )
             return retained
         return None
 
@@ -377,14 +452,14 @@ class SessionCacheManager(KVCacheManager):
         failed = []
         for req_id, args in work.items():
             seen = args[0]
-            retained = results[req_id]
-            if retained is None:
+            before = seen - self.num_evicted_tokens.get(req_id, 0)
+            result = results[req_id]
+            if result is None:
                 failed.append(req_id)
                 continue
-            if isinstance(retained, (tuple, list)):
-                retained, limit = retained
-                if limit is not None:
-                    self.limits[req_id].next_event = limit
+            retained, limit, metrics = result
+            if limit is not None:
+                self.limits[req_id].next_event = limit
             blocks = [m.req_to_blocks[req_id] for m in self.managers]
             freed = self.release_tail(blocks, retained)
             logger.info(
@@ -395,6 +470,18 @@ class SessionCacheManager(KVCacheManager):
                 freed,
             )
             self.num_evicted_tokens[req_id] = seen - retained
+            key, _ = self.active[req_id]
+            reason = events[req_id][0] if events and req_id in events else "action"
+            self.event_log.emit(
+                "compact",
+                req_id=req_id,
+                session_id=_session_id(key),
+                reason=reason,
+                logical_tokens=seen,
+                resident_before=before,
+                resident_after=retained,
+                **metrics,
+            )
         return failed
 
     def finish(self, request):
@@ -403,19 +490,34 @@ class SessionCacheManager(KVCacheManager):
         if active is None:
             return
         key, protected = active
+        seen = request.num_computed_tokens
         if (
             key is None
-            or request.num_computed_tokens < request.num_prompt_tokens
+            or seen < request.num_prompt_tokens
             or request.status
             not in (
                 RequestStatus.FINISHED_STOPPED,
                 RequestStatus.FINISHED_LENGTH_CAPPED,
             )
         ):
-            self.rpc(worker.discard_active, args=(req_id,))
+            before = max(0, seen - self.num_evicted_tokens.get(req_id, 0))
+            (metrics,) = self.rpc(worker.discard_active, args=(req_id, seen))
             del self.active[req_id]
+            self.event_log.emit(
+                "turn_end",
+                req_id=req_id,
+                session_id=_session_id(key),
+                status="discarded",
+                finish_status=request.status.name,
+                prompt_tokens=request.num_prompt_tokens,
+                output_tokens=request.num_output_tokens,
+                logical_tokens=seen,
+                resident_before=before,
+                resident_after=0,
+                protected_tokens=protected,
+                **(metrics or {}),
+            )
             return
-        seen = request.num_computed_tokens
         blocks = [manager.req_to_blocks[req_id] for manager in self.managers]
         tables = self.compression_tables(req_id, seen)
         handle = next(self.handles)
@@ -424,8 +526,19 @@ class SessionCacheManager(KVCacheManager):
         )
         if result is None:
             del self.active[req_id]
+            self.event_log.emit(
+                "turn_end",
+                req_id=req_id,
+                session_id=_session_id(key),
+                status="park_failed",
+                finish_status=request.status.name,
+                prompt_tokens=request.num_prompt_tokens,
+                output_tokens=request.num_output_tokens,
+                logical_tokens=seen,
+                protected_tokens=protected,
+            )
             return
-        before, retained, stats, next_event = result
+        before, retained, stats, next_event, metrics = result
         freed = self.release_tail(blocks, retained)
         limit = self.limits.get(req_id)
         if limit and next_event is not None:
@@ -435,9 +548,11 @@ class SessionCacheManager(KVCacheManager):
         for manager in self.managers:
             del manager.req_to_blocks[req_id]
         if key in self.idle:
-            self.discard(self.idle.pop(key))
+            self.discard(
+                self.idle.pop(key), reason="replace", session_id=_session_id(key)
+            )
         while len(self.idle) >= self.max_idle:
-            self.evict_oldest()
+            self.evict_oldest("max_idle")
         self.idle[key] = Snapshot(
             handle,
             request.all_token_ids[:seen],
@@ -456,6 +571,20 @@ class SessionCacheManager(KVCacheManager):
             freed,
             stats,
         )
+        self.event_log.emit(
+            "turn_end",
+            req_id=req_id,
+            session_id=_session_id(key),
+            status="parked",
+            finish_status=request.status.name,
+            prompt_tokens=request.num_prompt_tokens,
+            output_tokens=request.num_output_tokens,
+            logical_tokens=seen,
+            resident_before=before,
+            resident_after=retained,
+            protected_tokens=protected,
+            **metrics,
+        )
 
     def reset_active(self, request):
         self.needs_rebuild.discard(request.request_id)
@@ -463,7 +592,7 @@ class SessionCacheManager(KVCacheManager):
             # Native preemption replays the full logical transcript. Discard
             # the old score coordinates and retain the original prompt boundary.
             self.limits.pop(request.request_id, None)
-            _, protected = active
+            key, protected = active
             prompt = (
                 (layout_for(request), request.num_prompt_tokens, "preemption")
                 if self.schedule_options
@@ -480,12 +609,19 @@ class SessionCacheManager(KVCacheManager):
             )
             self.rpc(worker.start_session, args=args)
             logger.info("KV session preemption rebuild for %s", request.request_id)
+            self.event_log.emit(
+                "preemption",
+                req_id=request.request_id,
+                session_id=_session_id(key),
+                logical_tokens=request.num_computed_tokens,
+            )
 
     def free(self, request: Request) -> None:
         super().free(request)
         self.needs_rebuild.discard(request.request_id)
         self.limits.pop(request.request_id, None)
         self.num_evicted_tokens.pop(request.request_id, None)
+        self.prefix_misses.pop(request.request_id, None)
 
 
 class CompressionScheduler(Scheduler):
@@ -509,9 +645,11 @@ class CompressionScheduler(Scheduler):
             "options",
             "max_idle_sessions",
             "protected_tokens",
+            "event_log",
         }
         if unknown:
             raise ValueError(f"unknown kv_compression options: {sorted(unknown)}")
+        resolve_event_log_path(compression)
         parallel = config.parallel_config
         if (
             not current_platform.is_cuda()
@@ -610,6 +748,6 @@ class CompressionScheduler(Scheduler):
         super()._preempt_request(request, timestamp, drop_stale_output)
 
     def reset_prefix_cache(self, *args, **kwargs):
-        while self.kv_cache_manager.evict_oldest():
+        while self.kv_cache_manager.evict_oldest("reset"):
             pass
         return super().reset_prefix_cache(*args, **kwargs)

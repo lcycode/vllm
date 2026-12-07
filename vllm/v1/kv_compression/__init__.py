@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from .scheduler import CompressionScheduler
 
 _POLICY_PATHS = {
+    "fullkv": "vllm.v1.kv_compression.policy.KVCompressionPolicy",
     "actkv": "vllm.v1.kv_compression.methods.actkv.ActKVPolicy",
     "pacekv": "vllm.v1.kv_compression.methods.pacekv.PaceKVPolicy",
 }

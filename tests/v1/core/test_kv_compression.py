@@ -625,3 +625,66 @@ def test_flash_forward_observer_selects_correct_request_query_and_lse(monkeypatc
     assert observed.block_table.tolist() == [3, 2]
     torch.testing.assert_close(observed.query, query[2])
     torch.testing.assert_close(observed.logsumexp, lse[:, 2])
+
+
+def test_event_log_records_session_lifecycle_and_kv_overhead(tmp_path, monkeypatch):
+    import json
+
+    log_path = tmp_path / "kv-events.jsonl"
+    monkeypatch.setenv("VLLM_KV_COMPRESSION_EVENT_LOG", str(log_path))
+    full = FullAttentionSpec(
+        block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    recurrent = MambaSpec(block_size=64, shapes=((1,),), dtypes=(torch.float32,))
+    groups = [KVCacheGroupSpec(["attn"], full), KVCacheGroupSpec(["ssm"], recurrent)]
+    manager = SessionCacheManager(
+        KVCacheConfig(8, [], groups), 64, 64, 2, enable_caching=False
+    )
+    bind_cpu_worker(manager, monkeypatch)
+
+    a = request("A", [1, 2], key="trial-1")
+    manager.allocate_slots(a, 10)
+    schedule_new(manager, a)
+    a.append_output_token_ids(list(range(3, 12)))
+    a.num_computed_tokens = 10
+    a.status = RequestStatus.FINISHED_STOPPED
+    manager.finish(a)
+    manager.free(a)
+
+    a2 = request("A2", list(range(1, 14)), key="trial-1")
+    _, seen, _ = manager.get_computed_blocks(a2)
+    assert seen == 10
+    manager.allocate_slots(a2, 3)
+    schedule_new(manager, a2)
+    a2.num_computed_tokens = 13
+    a2.status = RequestStatus.FINISHED_STOPPED
+    manager.finish(a2)
+    manager.free(a2)
+
+    anon = request("B", [9, 9, 9], key=None)
+    manager.allocate_slots(anon, 3)
+    schedule_new(manager, anon)
+    anon.num_computed_tokens = 3
+    anon.status = RequestStatus.FINISHED_STOPPED
+    manager.finish(anon)
+    manager.free(anon)
+
+    manager.event_log.close()
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    by_event = [(r["event"], r.get("req_id"), r.get("session_id")) for r in records]
+    assert ("start", "A", "trial-1") in by_event
+    assert ("turn_end", "A", "trial-1") in by_event
+    assert ("start", "A2", "trial-1") in by_event
+    assert ("turn_end", "A2", "trial-1") in by_event
+    assert ("turn_end", "B", None) in by_event
+
+    a2_start = next(
+        r for r in records if r["event"] == "start" and r["req_id"] == "A2"
+    )
+    assert a2_start["cause"] == "resume"
+    assert a2_start["reused_tokens"] == 10 and a2_start["prefill_tokens"] == 3
+    a_end = next(r for r in records if r["event"] == "turn_end" and r["req_id"] == "A")
+    assert a_end["status"] == "parked" and a_end["freed_pages"] == 3
+    assert a_end["full_bytes"] > a_end["full_bytes_after"] > 0
+    b_end = next(r for r in records if r["event"] == "turn_end" and r["req_id"] == "B")
+    assert b_end["status"] == "discarded" and b_end["full_bytes"] > 0

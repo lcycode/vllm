@@ -9,7 +9,7 @@ runner's request-state slots and block-table representation.
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 import torch
@@ -59,10 +59,15 @@ class Session:
     evicted: int = 0
     pending_keep: torch.Tensor | None = None
     peak_resident: int = 0
+    turn_peak_resident: int = 0
     peak_full_bytes: int = 0
     turn_peak_full_bytes: int = 0
     peak_recurrent_bytes: int = 0
     released_pages: int = 0
+    # Lossless per-turn physical KV transition points:
+    # [logical_tokens, resident_tokens, full_bytes, recurrent_bytes].
+    turn_trace: list[list[int]] = field(default_factory=list)
+    trace_last: tuple[int, int, int] | None = None
 
 
 class CompressionRunner:
@@ -171,9 +176,9 @@ class CompressionRunner:
             state = self.active.get(req_id)
             offsets.append(state.evicted if state else 0)
             if state is not None:
-                state.peak_resident = max(
-                    state.peak_resident, start + n - state.evicted
-                )
+                resident = start + n - state.evicted
+                state.peak_resident = max(state.peak_resident, resident)
+                state.turn_peak_resident = max(state.turn_peak_resident, resident)
                 if getattr(self, "page_sizes", None):
                     allocation = [
                         count * size
@@ -182,13 +187,20 @@ class CompressionRunner:
                         )
                     ]
                     full_bytes = sum(allocation[g] for g in self.full_groups)
+                    recurrent_bytes = sum(allocation) - full_bytes
                     state.peak_full_bytes = max(state.peak_full_bytes, full_bytes)
                     state.turn_peak_full_bytes = max(
                         state.turn_peak_full_bytes, full_bytes
                     )
                     state.peak_recurrent_bytes = max(
-                        state.peak_recurrent_bytes, sum(allocation) - full_bytes
+                        state.peak_recurrent_bytes, recurrent_bytes
                     )
+                    trace_key = (full_bytes, recurrent_bytes, state.evicted)
+                    if trace_key != state.trace_last:
+                        state.turn_trace.append(
+                            [start + n, resident, full_bytes, recurrent_bytes]
+                        )
+                        state.trace_last = trace_key
                 if state.policy.tracks_forward:
                     state.policy.append(
                         start,
@@ -348,15 +360,29 @@ class CompressionRunner:
         state.policy.apply_keep(keep)
         return keep.shape[1]
 
-    def compact_event(self, state, seen, tables, counts, keep):
-        """Record allocator pages before/after the same policy event on any path."""
-        with state.policy.timed("move_seconds"):
-            retained = self.compact(state, seen - state.evicted, tables, keep)
+    @staticmethod
+    def _policy_event_summary(state: Session) -> dict:
+        raw = state.policy.stats()
+        if not raw:
+            return {}
+        events = raw.get("events")
+        if isinstance(events, list):
+            summary = {
+                k: v for k, v in raw.items() if k not in ("events", "session_starts")
+            }
+            summary["event_count"] = len(events)
+            if events:
+                summary["last_event"] = dict(events[-1])
+            return summary
+        return dict(raw)
+
+    def _allocation_metrics(
+        self, state: Session, counts: list[int], before: int, retained: int
+    ) -> tuple[list[int], int, dict]:
         after = counts.copy()
         for gid, size in self.full_groups.items():
             after[gid] = (retained + size - 1) // size
         freed = sum(counts) - sum(after)
-        state.released_pages += freed
         sizes = getattr(self, "page_sizes", ())
         full = sum(
             n * s
@@ -367,15 +393,47 @@ class CompressionRunner:
             n * s for i, (n, s) in enumerate(zip(after, sizes)) if i in self.full_groups
         )
         recurrent = sum(n * s for n, s in zip(counts, sizes)) - full
+        turn_peak_resident = max(state.turn_peak_resident, before)
+        state.turn_peak_resident = turn_peak_resident
+        state.peak_resident = max(state.peak_resident, turn_peak_resident)
+        turn_peak_full_bytes = max(state.turn_peak_full_bytes, full)
+        state.turn_peak_full_bytes = turn_peak_full_bytes
+        state.peak_full_bytes = max(state.peak_full_bytes, turn_peak_full_bytes)
+        state.peak_recurrent_bytes = max(state.peak_recurrent_bytes, recurrent)
+        metrics = {
+            "occupied_pages": list(counts),
+            "occupied_pages_after": after,
+            "freed_pages": freed,
+            "released_pages": state.released_pages,
+            "full_bytes": full,
+            "full_bytes_after": full_after,
+            "recurrent_bytes": recurrent,
+            "turn_peak_resident": turn_peak_resident,
+            "peak_resident": state.peak_resident,
+            "turn_peak_full_bytes": turn_peak_full_bytes,
+            "peak_full_bytes": state.peak_full_bytes,
+            "peak_recurrent_bytes": state.peak_recurrent_bytes,
+        }
+        return after, freed, metrics
+
+    def compact_event(self, state, seen, tables, counts, keep):
+        """Record allocator pages before/after the same policy event on any path."""
+        before = seen - state.evicted
+        with state.policy.timed("move_seconds"):
+            retained = self.compact(state, before, tables, keep)
+        _, freed, metrics = self._allocation_metrics(state, counts, before, retained)
+        state.released_pages += freed
+        metrics["released_pages"] = state.released_pages
         state.policy.record_compaction(
             occupied_pages=counts,
-            full_bytes=full,
-            full_bytes_after=full_after,
-            recurrent_bytes=recurrent,
+            full_bytes=metrics["full_bytes"],
+            full_bytes_after=metrics["full_bytes_after"],
+            recurrent_bytes=metrics["recurrent_bytes"],
             freed_pages=freed,
-            peak_full_bytes=max(state.turn_peak_full_bytes, full),
+            peak_full_bytes=metrics["turn_peak_full_bytes"],
         )
-        return retained
+        metrics["policy"] = self._policy_event_summary(state)
+        return retained, metrics
 
     def compact_active(self, requests):
         retained_by_id = {}
@@ -388,22 +446,28 @@ class CompressionRunner:
                 if event:
                     reason, reserve = event
                     keep = state.policy.select_event(reason, reserve=reserve)
-                    retained = self.compact_event(state, seen, tables, counts, keep)
+                    retained, metrics = self.compact_event(
+                        state, seen, tables, counts, keep
+                    )
+                    next_boundary = state.policy.next_boundary()
                 else:
                     assert state.pending_keep is not None
                     retained = self.compact(state, length, tables, state.pending_keep)
+                    _, freed, metrics = self._allocation_metrics(
+                        state, counts, length, retained
+                    )
+                    state.released_pages += freed
+                    metrics["released_pages"] = state.released_pages
+                    metrics["policy"] = self._policy_event_summary(state)
+                    next_boundary = None
                 index = self.runner.req_states.req_id_to_index[req_id]
                 for gid, size in self.full_groups.items():
                     used = (retained + size - 1) // size
-                    if not event:
-                        state.released_pages += counts[gid] - used
                     # Native allocation appends at this CPU count on the next
                     # step; stale table entries beyond it are never gathered.
                     self.runner.block_tables.num_blocks.np[gid, index] = used
                 state.evicted = seen - retained
-                retained_by_id[req_id] = (
-                    (retained, state.policy.next_boundary()) if event else retained
-                )
+                retained_by_id[req_id] = (retained, next_boundary, metrics)
             except Exception:
                 logger.exception("Failed to compact active request %s", req_id)
                 retained_by_id[req_id] = None
@@ -421,16 +485,17 @@ class CompressionRunner:
         try:
             keep = state.policy.finish_turn(length, state.protected)
             counts = self.page_counts(req_id)
-            retained = self.compact_event(state, seen, tables, counts, keep)
-            state.turn_peak_full_bytes = sum(
-                ((retained + size - 1) // size) * self.page_sizes[gid]
-                for gid, size in self.full_groups.items()
-            )
+            retained, metrics = self.compact_event(state, seen, tables, counts, keep)
+            metrics["kv_trace"] = state.turn_trace
+            state.turn_trace = []
+            state.trace_last = None
+            state.turn_peak_resident = retained
+            state.turn_peak_full_bytes = metrics["full_bytes_after"]
             stats = dict(state.policy.stats())
             if "events" in stats:
                 stats["events"] = len(stats["events"])
                 stats.pop("session_starts", None)
-            result = length, retained, stats, state.policy.next_boundary()
+            result = (length, retained, stats, state.policy.next_boundary(), metrics)
         except Exception:
             # A copy can fail after some layers have moved. Retire this session
             # and let the scheduler finish the request through its native free().
@@ -495,9 +560,11 @@ def reclaim_parked(worker, handle, seen, tables, counts, reason, reserve):
     state = adapter.parked[handle]
     try:
         keep = state.policy.select_event(reason, reserve=reserve)
-        retained = adapter.compact_event(state, seen, tables, counts, keep)
+        retained, metrics = adapter.compact_event(state, seen, tables, counts, keep)
         state.evicted = seen - retained
-        return retained, state.policy.next_boundary()
+        state.turn_peak_resident = retained
+        state.turn_peak_full_bytes = metrics["full_bytes_after"]
+        return retained, state.policy.next_boundary(), metrics
     except Exception:
         logger.exception("Failed to compact parked KV session %s", handle)
         return None
@@ -505,8 +572,37 @@ def reclaim_parked(worker, handle, seen, tables, counts, reason, reserve):
         torch.cuda.synchronize(adapter.runner.device)
 
 
-def discard_active(worker, req_id):
-    worker.model_runner.kv_compression.active.pop(req_id, None)
+def discard_active(worker, req_id, seen=None):
+    adapter = worker.model_runner.kv_compression
+    state = adapter.active.pop(req_id, None)
+    if state is None:
+        return None
+    resident = (
+        max(0, seen - state.evicted) if seen is not None else state.turn_peak_resident
+    )
+    req_to_index = getattr(
+        getattr(adapter.runner, "req_states", None), "req_id_to_index", None
+    )
+    if req_to_index is not None and req_id in req_to_index:
+        counts = adapter.page_counts(req_id)
+        _, _, metrics = adapter._allocation_metrics(state, counts, resident, resident)
+        metrics["full_bytes_after"] = 0
+        metrics["occupied_pages_after"] = [0] * len(counts)
+    else:
+        turn_peak_resident = max(state.turn_peak_resident, resident)
+        state.peak_resident = max(state.peak_resident, turn_peak_resident)
+        metrics = {
+            "freed_pages": 0,
+            "released_pages": state.released_pages,
+            "turn_peak_resident": turn_peak_resident,
+            "peak_resident": state.peak_resident,
+            "turn_peak_full_bytes": state.turn_peak_full_bytes,
+            "peak_full_bytes": state.peak_full_bytes,
+            "peak_recurrent_bytes": state.peak_recurrent_bytes,
+        }
+    metrics["kv_trace"] = state.turn_trace
+    metrics["policy"] = adapter._policy_event_summary(state)
+    return metrics
 
 
 def discard_parked(worker, handle):

@@ -283,7 +283,8 @@ def http_server(tmp_path, monkeypatch, request):
             "kv_compression": {
                 "policy": "pacekv",
                 "options": {
-                    "observation_window": 8,
+                    "history_blocks": 1,
+                    "recent_turns": 0,
                     "capacity": 384,
                     "ranking": "recency",
                 },
@@ -664,11 +665,8 @@ def test_react_session_reuses_only_matching_marker_profiles(http_server):
     assert session_key(third) != session_key(fourth)
     assert engine.cache_hits[second.request_id] > 0
     assert engine.cache_hits[fourth.request_id] == 0
-    layout = second.sampling_params.extra_args["kv_prompt_spans"]
-    assert "reasoning" not in {span[1] for span in layout}
     snapshot = engine.scheduler.kv_cache_manager.idle[session_key(second)]
     state = engine.adapter.parked[snapshot.handle]
-    assert state.policy.think.start == "<plan>"
     assert state.policy.session_starts[-1]["cause"] == "resume"
 
 
@@ -689,11 +687,9 @@ def test_turn_end_budget_through_http_and_exact_prefix_resume(http_server):
 
     asyncio.run(run())
     for first, second in zip(engine.requests[::2], engine.requests[1::2]):
-        # Labels come from the real chat template, including earlier turns.
+        # Labels come from the real chat template, separating fixed and nonfixed turns.
         spans = second.sampling_params.extra_args["kv_prompt_spans"]
-        assert {"fixed", "reasoning", "tool_call", "tool_result"} <= {
-            s[1] for s in spans
-        }
+        assert {s[1] for s in spans} == {"fixed", "nonfixed"}
         snapshot = engine.scheduler.kv_cache_manager.idle[session_key(second)]
         state = engine.adapter.parked[snapshot.handle]
         previous, current = state.policy.events

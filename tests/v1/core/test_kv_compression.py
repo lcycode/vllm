@@ -241,7 +241,8 @@ def test_turn_budget_reclaims_only_when_exact_suffix_needs_space(
             tokenizer=None,
             num_layers=1,
             device="cpu",
-            observation_window=8,
+            history_blocks=2,
+            recent_turns=1,
             capacity=cap,
             watermark_ratio=None,
             ranking="recency",
@@ -249,7 +250,7 @@ def test_turn_budget_reclaims_only_when_exact_suffix_needs_space(
 
     adapter, kv = bind_cpu_worker(cache, monkeypatch, factory=factory)
     a = request("a", list(range(12)))
-    a.sampling_params.extra_args["kv_prompt_spans"] = [[12, "answer", 1]]
+    a.sampling_params.extra_args["kv_prompt_spans"] = [[12, "nonfixed", 1]]
     assert cache.allocate_slots(a, 12) is not None
     schedule_new(cache, a)
     state = adapter.active["a"]
@@ -262,13 +263,13 @@ def test_turn_budget_reclaims_only_when_exact_suffix_needs_space(
     a.status = RequestStatus.FINISHED_STOPPED
     cache.finish(a)
     cache.free(a)
-    assert state.policy.events[-1]["excess"] == 1
-    assert state.evicted == 0  # no speculative headroom at the end of the turn
+    assert state.policy.events[-1]["excess"] == 0
+    assert state.evicted == 0  # recent turn stays intact until space is needed
 
     b = request("b", list(range(14)))
     b.sampling_params.extra_args["kv_prompt_spans"] = [
-        [12, "answer", 1],
-        [14, "tool_result", 1],
+        [12, "nonfixed", 1],
+        [14, "nonfixed", 1],
     ]
     hit, seen, _ = cache.get_computed_blocks(b)
     assert seen == 12
@@ -279,7 +280,7 @@ def test_turn_budget_reclaims_only_when_exact_suffix_needs_space(
     assert state.policy.events[-1]["reason"] == reason
     assert state.policy.events[-1]["freed_pages"] == 1
     assert limit.next_event == seen + cap - 8
-    assert [pos for pos, _, _ in state.policy.positions] == list(range(4, 12))
+    assert state.policy.positions == list(range(4, 12))
     blocks = cache.get_blocks("b").get_block_ids()
     assert kv[0, blocks[0][:2]].flatten().tolist() == list(range(4, 12))
     if reason == "pool_pressure":
@@ -289,7 +290,7 @@ def test_turn_budget_reclaims_only_when_exact_suffix_needs_space(
         assert cache.allocate_slots(b, 4) is not None
         assert state.policy.events[-1]["reason"] == "pool_pressure"
         assert state.evicted == 6 and cache.num_evicted_tokens["b"] == 6
-        assert [pos for pos, _, _ in state.policy.positions] == list(range(6, 14))
+        assert state.policy.positions == list(range(6, 14))
 
 
 def test_prefix_misses_failed_admission_and_pressure_release(engine):
@@ -351,7 +352,7 @@ def test_rewritten_tool_turn_rebuilds_with_rendered_instruction_boundary(engine)
     req = request("replay", [1, 9, 8, 7, 6])
     req.sampling_params.extra_args["kv_prompt_spans"] = [
         [1, "fixed", 0],
-        [5, "unknown", 1],
+        [5, "nonfixed", 1],
     ]
     assert manager.get_computed_blocks(req)[1] == 0
     assert manager.allocate_slots(req, req.num_prompt_tokens) is not None

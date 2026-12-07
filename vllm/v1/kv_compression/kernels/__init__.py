@@ -1,1 +1,1 @@
-"""Attention scoring and compaction kernels."""
+"""Attention scoring kernel."""

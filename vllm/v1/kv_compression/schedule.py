@@ -8,15 +8,7 @@ from typing_extensions import TypedDict
 
 MAX_BRANCHES_PER_SESSION = 4
 
-KINDS = {
-    "fixed",
-    "user",
-    "tool_result",
-    "tool_call",
-    "answer",
-    "reasoning",
-    "unknown",
-}
+KINDS = {"fixed", "nonfixed"}
 
 
 class ScheduleOptions(TypedDict):

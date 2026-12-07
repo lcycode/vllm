@@ -42,7 +42,7 @@ class ActKVPolicy(KVCompressionPolicy):
                 pass
         spans = [[fixed, "fixed", 0]] if fixed else []
         if fixed < len(ids):
-            spans.append([len(ids), "unknown", 1])
+            spans.append([len(ids), "nonfixed", 1])
         return spans
 
     def __init__(

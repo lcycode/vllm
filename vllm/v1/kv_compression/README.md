@@ -48,7 +48,7 @@ affected session must be rebuilt. Prompt chunks and role transitions do not
 constitute a completed model turn.
 
 For a concrete example matching the CPU contract tests, use PaceKV with
-`observation_window=2`, `capacity=16`, `watermark_ratio=None`, `recent_turns=0`,
+`history_blocks=1`, `recent_turns=0`, `capacity=16`, `watermark_ratio=None`,
 `ranking="recency"`, two fixed tokens, and allocator blocks of two tokens. These
 deliberately small numbers illustrate state changes; they are not recommended
 experiment settings.
@@ -59,10 +59,11 @@ experiment settings.
 | After retaining `[0, 1, 6, 7, 8, 9]` in each full-attention layer | 10 | 6 | 3 |
 | After an exact continuation forwards three new tokens | 13 | 9 | 5 |
 
-At the first decision, eight nonfixed tokens have been seen. Their budget is
-`2 + floor(2 * ln(8 / 2)) = 4`, so four nonfixed tokens are removed. The two fixed
-tokens and the recent window survive. The eviction offset is `10 - 6 = 4`; the
-next capacity boundary is logical position `10 + 16 - 6 = 20`. A final sample at
+At the first decision, eight nonfixed tokens (`M = 4` physical blocks) have been
+seen. Their block budget is `1 + floor(1 * ln(4 / 1)) = 2` blocks (`4` slots),
+so four nonfixed tokens (`2` whole blocks) are removed. The two fixed tokens and
+the newest base block survive. The eviction offset is `10 - 6 = 4`; the next
+capacity boundary is logical position `10 + 16 - 6 = 20`. A final sample at
 position 10 has no KV in the snapshot. If the next prompt matches the ten-token
 forwarded prefix and adds that sample plus two tool-result tokens, only those
 three suffix tokens are forwarded. Their RoPE positions are 10, 11, and 12, and
@@ -153,12 +154,10 @@ Responses/Messages conversion, DP routing, native request objects, and output
 processing retain upstream implementations. SWE-specific HTTP tracing is not part
 of the compression backend.
 
-## Compaction implementations
+## Compaction implementation
 
-Serving uses `pages.compact_layer` for ordered survivor movement. The standalone
-Triton compaction kernel remains covered by direct plan/copy tests while its
-performance is evaluated against the serving path. The separate simulated paged
-cache and its benchmark were removed; they were not used by serving.
+Serving uses `pages.compact_layer` for ordered survivor movement across full-attention
+pages, and `kernels/lse_attn.py` for in-place LSE attention recovery.
 
 ActKV implements the paper's growing confidence budget; the bidirectional shrink
 extension has been removed. Offline clients can read parked-session statistics

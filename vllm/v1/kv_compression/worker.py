@@ -140,7 +140,10 @@ class CompressionRunner:
                 "KV compression requires at least one full attention layer"
             )
         # Check server policy options before accepting any requests.
-        self.new_policy()
+        probe = self.new_policy()
+        self.observed_layers = {
+            index for index in range(len(self.layers)) if probe.wants_layer(index)
+        }
 
     def new_policy(self):
         policy = self.policy_cls(
@@ -230,9 +233,11 @@ class CompressionRunner:
                 device=batch.positions.device,
             )
         if collecting != self.collecting:
+            observed = getattr(self, "observed_layers", None)
             for index, (_, layer) in enumerate(self.layers):
+                active = collecting and (observed is None or index in observed)
                 layer.impl.kv_query_observer = (
-                    partial(self.observe, index) if collecting else None
+                    partial(self.observe, index) if active else None
                 )
             self.collecting = collecting
 
@@ -539,6 +544,7 @@ def start_session(
         layout, prompt_end, cause = prompt
         state.policy.start_prompt(layout, prompt_end, handle is not None, cause)
     adapter.active[req_id] = state
+    return state.policy.cold_boundary(protected) if handle is None else None
 
 
 @torch.inference_mode()

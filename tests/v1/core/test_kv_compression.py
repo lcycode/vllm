@@ -243,6 +243,7 @@ def test_turn_budget_reclaims_only_when_exact_suffix_needs_space(
             device="cpu",
             observation_window=8,
             capacity=cap,
+            watermark_ratio=None,
             ranking="recency",
         )
 

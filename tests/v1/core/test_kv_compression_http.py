@@ -716,7 +716,12 @@ def test_turn_end_budget_through_http_and_exact_prefix_resume(http_server):
                 and event["full_bytes_after"] < event["full_bytes"]
             )
         assert snapshot.retained == current["after"]
-        assert snapshot.limit.next_event == current["logical"] + 384 - snapshot.retained
+        assert (
+            current["logical"]
+            < snapshot.limit.next_event
+            < current["logical"] + 384 - snapshot.retained
+        )
+        assert snapshot.limit.kind == "watermark"
         assert state.released_pages == previous["freed_pages"] + current["freed_pages"]
 
 

@@ -39,15 +39,19 @@ prefix miss / lost snapshot / preemption -> full logical-history prefill
 failed physical copy -> synchronize -> discard affected session
 ```
 
-An idle snapshot exclusively owns its pages. A page may be reassigned only after
-all model writes and survivor copies complete. A failed copy may have modified
-some layers, so the affected session must be rebuilt. Prompt chunks and role
-transitions do not constitute a completed model turn.
+An idle snapshot exclusively owns its pages. Each session key maintains a bounded
+multi-branch LRU snapshot pool (matching the longest exact prefix first) so
+auxiliary helper requests sharing a session header do not overwrite an active
+long-horizon trajectory. A page may be reassigned only after all model writes and
+survivor copies complete. A failed copy may have modified some layers, so the
+affected session must be rebuilt. Prompt chunks and role transitions do not
+constitute a completed model turn.
 
 For a concrete example matching the CPU contract tests, use PaceKV with
-`observation_window=2`, `capacity=16`, `ranking="recency"`, two fixed tokens, and
-allocator blocks of two tokens. These deliberately small numbers illustrate
-state changes; they are not recommended experiment settings.
+`observation_window=2`, `capacity=16`, `watermark_ratio=None`, `recent_turns=0`,
+`ranking="recency"`, two fixed tokens, and allocator blocks of two tokens. These
+deliberately small numbers illustrate state changes; they are not recommended
+experiment settings.
 
 | Point | Logical forwarded length | Resident slots | Full-attention allocator pages per group |
 | --- | --- | --- | --- |
@@ -72,8 +76,9 @@ events. The public lifecycle is:
 
 1. Bind cache geometry, optional client markers, and the rendered prompt.
 2. For policies with `tracks_forward=True`, call `append` with a contiguous
-   logical range. `wants_query` selects decode observations; all full-attention
-   layers arrive before `end_query`.
+   logical range. `wants_query` selects decode observations and `wants_layer`
+   selects which full-attention layers emit Q/LSE; all selected layers arrive
+   before `end_query`.
 3. Deliver sampling logits only when requested. `on_sample` observes the new
    token before its forward. `finish_turn` handles normal request completion.
 4. At a scheduler limit or allocation pressure, call `select_event`.
@@ -99,15 +104,15 @@ The public scheduler protocol is the `ScheduleOptions` TypedDict in
 | Setting | Current meaning |
 | --- | --- |
 | `None` | Sample-driven selection, used by ActKV. |
-| `capacity` | PaceKV turn-end decisions; the session capacity and pool pressure may require earlier reclamation. |
+| `capacity` | PaceKV turn-end decisions; the soft watermark, session capacity, and pool pressure may require earlier reclamation. |
 
 Lengths and capacity use token positions, while page counts describe physical
 allocations. Built-in policies validate their configuration before returning
 this record. TypedDict provides field/type declarations without runtime
 validation of third-party implementations; a custom policy must supply a valid
-positive capacity. Supported `select_event` reasons are `step`, `capacity`, and
-`pool_pressure`. A selection that preserves all tokens does not promise that the
-next allocation will fit.
+positive capacity. Supported `select_event` reasons are `step`, `watermark`,
+`capacity`, and `pool_pressure`. A selection that preserves all tokens does not
+promise that the next allocation will fit.
 
 Changing this public scheduling contract can require scheduler changes. Changing
 scores, retention budgets, or the next boundary does not: active compaction,

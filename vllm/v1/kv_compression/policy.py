@@ -97,6 +97,10 @@ class KVCompressionPolicy:
     def wants_query(self, token_id: int) -> bool:
         return False
 
+    def wants_layer(self, layer: int) -> bool:
+        """Select which full-attention layers emit Q/LSE observations."""
+        return True
+
     def observe(self, layer: int, query: PagedQuery) -> None:
         pass
 
@@ -154,11 +158,15 @@ class KVCompressionPolicy:
         """Remap policy state to the same resident indices as the engine."""
 
     def next_boundary(self) -> int | None:
-        """Return the next logical exclusive capacity boundary.
+        """Return the next logical exclusive capacity or watermark boundary.
 
         None leaves the scheduler's known limit unchanged. Callers need not
         know the policy's budget or event-storage format.
         """
+        return None
+
+    def cold_boundary(self, protected: int) -> int | None:
+        """Return the initial forward boundary for a newly started session."""
         return None
 
     def record_compaction(

@@ -3,7 +3,6 @@
 """Exclusive, bounded turn snapshots on vLLM's existing block pool."""
 
 import itertools
-from collections import OrderedDict
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
@@ -18,7 +17,7 @@ from . import compression_config, worker
 from .allocator import ResidentFullAttentionManager
 from .event_log import KVEventLog, resolve_event_log_path
 from .markers import MarkerProfile, request_markers
-from .schedule import ForwardLimit, layout_for
+from .schedule import MAX_BRANCHES_PER_SESSION, ForwardLimit, IdlePool, layout_for
 
 logger = init_logger(__name__)
 SessionKey = tuple[str | None, str] | tuple[str | None, str, MarkerProfile]
@@ -94,13 +93,29 @@ class SessionCacheManager(KVCacheManager):
                 native, self.num_evicted_tokens
             )
         self.coordinator.single_type_managers = self.managers = tuple(managers)
-        self.idle: OrderedDict[SessionKey, Snapshot] = OrderedDict()
+        self.idle = IdlePool()
         self.claimed: dict[str, tuple[SessionKey, Snapshot]] = {}
         self.active: dict[str, tuple[SessionKey | None, int]] = {}
         self.needs_rebuild: set[str] = set()
         self.prefix_misses: dict[str, tuple[int, int]] = {}
         self.handles = itertools.count()
         self.event_log = KVEventLog(resolve_event_log_path(config))
+        self.initial_boundary_fn = None
+        if self.schedule_options and isinstance(config.get("policy"), str):
+            try:
+                from vllm.utils.import_utils import resolve_obj_by_qualname
+
+                policy_cls = resolve_obj_by_qualname(config["policy"])
+                fn = getattr(policy_cls, "initial_forward_boundary", None)
+                if callable(fn):
+                    block_size = max(self.full_groups.values())
+                    cap = self.schedule_options["capacity"]
+                    opts = config.get("options", {})
+                    self.initial_boundary_fn = lambda layout, prot: fn(
+                        opts, block_size, cap, layout, prot
+                    )
+            except Exception:
+                self.initial_boundary_fn = None
 
     def discard(
         self, snapshot, *, reason: str = "discard", session_id: str | None = None
@@ -145,23 +160,40 @@ class SessionCacheManager(KVCacheManager):
         if not supports_compression(request):
             return super().get_computed_blocks(request, max_cache_hit_length)
         key = session_key(request)
-        snap = self.idle.get(key)
-        if snap is None or request.num_preemptions:
+        candidates = self.idle.candidates(key)
+        if not candidates or request.num_preemptions:
             return super().get_computed_blocks(request, max_cache_hit_length)
-        seen = len(snap.tokens)
         ids = request.prompt_token_ids
-        # A new request needs at least one suffix token to produce fresh logits.
-        if (
-            ids is None
-            or len(ids) <= seen
-            or seen > request.get_max_cache_hit_length(max_cache_hit_length)
-            or self.protected_length(request, snap.protected) != snap.protected
-            or not self.compatible_layout(request, snap)
-            or ids[:seen] != snap.tokens
-        ):
-            shared = next(
-                (i for i, (a, b) in enumerate(zip(snap.tokens, ids or ())) if a != b),
-                min(seen, len(ids or ())),
+        max_hit = request.get_max_cache_hit_length(max_cache_hit_length)
+        snap = None
+        for candidate in candidates:
+            seen = len(candidate.tokens)
+            # A new request needs at least one suffix token to produce fresh logits.
+            if (
+                ids is not None
+                and len(ids) > seen
+                and seen <= max_hit
+                and self.protected_length(request, candidate.protected)
+                == candidate.protected
+                and self.compatible_layout(request, candidate)
+                and ids[:seen] == candidate.tokens
+            ):
+                snap = candidate
+                break
+        if snap is None:
+            shared, seen = max(
+                (
+                    next(
+                        (
+                            i
+                            for i, (a, b) in enumerate(zip(c.tokens, ids or ()))
+                            if a != b
+                        ),
+                        min(len(c.tokens), len(ids or ())),
+                    ),
+                    len(c.tokens),
+                )
+                for c in candidates
             )
             self.prefix_misses[request.request_id] = (shared, seen)
             logger.info(
@@ -172,21 +204,23 @@ class SessionCacheManager(KVCacheManager):
             )
             return super().get_computed_blocks(request, max_cache_hit_length)
 
+        seen = len(snap.tokens)
         if snap.limit is not None and snap.limit.next_event <= seen:
             # The previous turn could finish exactly at capacity without any
             # pending append. Only this matching suffix now requires headroom.
             if (
                 self.reclaim_snapshot(
                     snap,
-                    "capacity",
+                    snap.limit.kind,
                     1,
                     session_id=_session_id(key),
                     req_id=request.request_id,
                 )
                 is None
             ):
+                self.idle.pop_snapshot(snap.handle)
                 self.discard(
-                    self.idle.pop(key),
+                    snap,
                     reason="capacity_failed",
                     session_id=_session_id(key),
                 )
@@ -195,7 +229,7 @@ class SessionCacheManager(KVCacheManager):
                 return super().get_computed_blocks(request, max_cache_hit_length)
 
         req_id = request.request_id
-        del self.idle[key]
+        self.idle.pop_snapshot(snap.handle)
         for gid, manager in enumerate(self.managers):
             manager.req_to_blocks[req_id] = snap.blocks[gid]
             # v0.34 uses this registration to distinguish an already-owned
@@ -236,10 +270,21 @@ class SessionCacheManager(KVCacheManager):
             return None
         req_id = request.request_id
         if req_id not in self.limits:
-            boundary = self.schedule_options["capacity"]
+            cap = self.schedule_options["capacity"]
+            layout = layout_for(request)
             if req_id in self.claimed:
-                boundary = self.claimed[req_id][1].limit.next_event
-            self.limits[req_id] = ForwardLimit(boundary, layout_for(request))
+                snap = self.claimed[req_id][1]
+                cap_boundary = len(snap.tokens) + cap - snap.retained
+                boundary = snap.limit.next_event
+                kind = "watermark" if boundary < cap_boundary else "capacity"
+            else:
+                init_fn = getattr(self, "initial_boundary_fn", None)
+                prot = self.protected_length(
+                    request, 0 if layout else request.num_prompt_tokens
+                )
+                boundary = init_fn(layout, prot) if init_fn is not None else cap
+                kind = "watermark" if boundary < cap else "capacity"
+            self.limits[req_id] = ForwardLimit(boundary, layout, kind)
         return self.limits[req_id]
 
     def allocate_slots(self, request, num_new_tokens, *args, **kwargs):
@@ -271,7 +316,12 @@ class SessionCacheManager(KVCacheManager):
                 )
                 succeeded = retained is not None
                 if succeeded:
-                    limit.next_event = snap.limit.next_event
+                    cap_boundary = (
+                        len(snap.tokens)
+                        + self.schedule_options["capacity"]
+                        - retained
+                    )
+                    limit.update(snap.limit.next_event, cap_boundary)
                     self.num_evicted_tokens[req_id] = len(snap.tokens) - retained
             elif req_id in self.active:
                 succeeded = not self.compact_active(
@@ -349,7 +399,9 @@ class SessionCacheManager(KVCacheManager):
                 prompt,
                 markers,
             )
-            self.rpc(worker.start_session, args=args)
+            (cold_limit,) = self.rpc(worker.start_session, args=args)
+            if handle is None and limit is not None and cold_limit is not None:
+                limit.update(cold_limit, self.schedule_options["capacity"])
             self.active[new.req_id] = (key, protected)
             miss = self.prefix_misses.pop(new.req_id, None)
             start_fields = {
@@ -423,8 +475,9 @@ class SessionCacheManager(KVCacheManager):
             retained, next_event, metrics = result
             self.release_tail(snap.blocks, retained)
             snap.retained = retained
-            if next_event is not None:
-                snap.limit.next_event = next_event
+            if next_event is not None and snap.limit is not None:
+                cap_boundary = seen + self.schedule_options["capacity"] - retained
+                snap.limit.update(next_event, cap_boundary)
             self.event_log.emit(
                 "compact",
                 req_id=req_id,
@@ -459,7 +512,12 @@ class SessionCacheManager(KVCacheManager):
                 continue
             retained, limit, metrics = result
             if limit is not None:
-                self.limits[req_id].next_event = limit
+                cap_boundary = (
+                    seen + self.schedule_options["capacity"] - retained
+                    if self.schedule_options
+                    else limit
+                )
+                self.limits[req_id].update(limit, cap_boundary)
             blocks = [m.req_to_blocks[req_id] for m in self.managers]
             freed = self.release_tail(blocks, retained)
             logger.info(
@@ -542,15 +600,20 @@ class SessionCacheManager(KVCacheManager):
         freed = self.release_tail(blocks, retained)
         limit = self.limits.get(req_id)
         if limit and next_event is not None:
-            limit.next_event = next_event
+            cap_boundary = (
+                seen + self.schedule_options["capacity"] - retained
+                if self.schedule_options
+                else next_event
+            )
+            limit.update(next_event, cap_boundary)
         # Transfer ownership out of the completed request before native free().
         # Recurrent pages follow the session intact, including their logical layout.
         for manager in self.managers:
             del manager.req_to_blocks[req_id]
-        if key in self.idle:
-            self.discard(
-                self.idle.pop(key), reason="replace", session_id=_session_id(key)
-            )
+        while self.idle.count_for_key(key) >= MAX_BRANCHES_PER_SESSION:
+            oldest = self.idle.pop_oldest_for_key(key)
+            if oldest is not None:
+                self.discard(oldest, reason="replace", session_id=_session_id(key))
         while len(self.idle) >= self.max_idle:
             self.evict_oldest("max_idle")
         self.idle[key] = Snapshot(

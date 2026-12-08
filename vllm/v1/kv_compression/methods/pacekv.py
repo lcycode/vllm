@@ -14,6 +14,7 @@ import torch
 from ..kernels.lse_attn import action_scores, action_scores_ref
 from ..policy import KVCompressionPolicy
 from ..schedule import ScheduleOptions
+from ..tp import tp_all_reduce
 from .pacekv_config import pacekv_config
 from .pacekv_labels import prompt_layout
 
@@ -275,6 +276,7 @@ class PaceKVPolicy(KVCompressionPolicy):
         if self.observed_layers != len(self.active_layers):
             raise RuntimeError("incomplete full-attention observation")
         with self.timed("score_seconds"):
+            self.layer_peak = tp_all_reduce(self.layer_peak, op="max")
             n = len(self.positions)
             self.step_count[:n] += 1
             cur = self.step_mean[:n]

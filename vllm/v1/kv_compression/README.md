@@ -15,7 +15,9 @@ requires validating its page ownership and observation lifecycle first.
 | `attention.py` | Obtaining Q and LSE from the same attention operation only when an observer is active. |
 | `scheduler.py`, `allocator.py`, `schedule.py` | Allocation limits, active/idle page ownership, exact-prefix continuation, and reclamation under pressure. |
 | `pages.py`, `kernels/` | Physical cache access and tensor operations, with reference implementations. |
-| `inputs.py`, `markers.py` | Validating request metadata and labeling the prompt actually rendered by vLLM. |
+| `inputs.py`, `markers.py` | Validating request metadata, DP session affinity, and labeling the prompt actually rendered by vLLM. |
+| `monitoring/` | Structured JSONL event logging (`event_log.py`), passive native FullKV tracing (`tracing_scheduler.py`), and offline snapshot diagnostics (`diagnostics.py`). |
+| `tp.py` | Tensor-parallel score all-reduce and per-rank physical KV metric aggregation. |
 
 Keep upstream edits at the lifecycle points that supply these modules with
 information. Upstream callers must not know ActKV scores, PaceKV budget formulas,

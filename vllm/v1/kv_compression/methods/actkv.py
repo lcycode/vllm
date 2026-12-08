@@ -9,6 +9,7 @@ import torch
 from ..action_region import ActionRegionDetector
 from ..kernels.lse_attn import action_scores, action_scores_ref
 from ..policy import KVCompressionPolicy, PagedQuery, PagedQueryBatch
+from ..tp import tp_all_reduce, tp_world_size
 from .actkv_budget import ConfidenceBudget, FixedBudget
 from .actkv_config import BudgetConfig, EvictionConfig
 from .actkv_eviction import ActionLRFU
@@ -159,6 +160,11 @@ class ActKVPolicy(KVCompressionPolicy):
         rows = [row for row in self.rows if row is not None]
         if len(rows) != len(self.rows):
             raise RuntimeError("missing action query from a full-attention layer")
+        if tp_world_size() > 1:
+            stacked = torch.stack(rows, dim=0)
+            op = "mean" if self.policy.head_reduce == "mean" else "max"
+            stacked = tp_all_reduce(stacked, op=op)
+            rows = list(stacked.unbind(0))
         self.policy.observe(rows, in_action=True)
         self.rows = [None] * len(self.rows)
 

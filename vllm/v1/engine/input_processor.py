@@ -32,7 +32,10 @@ from vllm.utils.async_utils import make_async
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
-from vllm.v1.kv_compression.inputs import prepare_compression_input
+from vllm.v1.kv_compression.inputs import (
+    prepare_compression_input,
+    select_compression_dp_rank,
+)
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 logger = init_logger(__name__)
@@ -531,6 +534,11 @@ class InputProcessor:
                         mm_hash=base_mm_hash,
                     )
                 )
+
+        if data_parallel_rank is None:
+            data_parallel_rank = select_compression_dp_rank(
+                self.vllm_config, sampling_params, session_id
+            )
 
         return EngineCoreRequest(
             request_id=request_id,

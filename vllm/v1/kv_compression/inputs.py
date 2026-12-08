@@ -3,10 +3,33 @@
 """Carry compression metadata from rendered inputs to an engine request."""
 
 import asyncio
+import hashlib
 
 from . import compression_config
 from .markers import request_markers
 from .schedule import validate_layout
+
+
+def select_compression_dp_rank(config, params, session_id) -> int | None:
+    """Deterministically route keyed compression sessions to one DP replica."""
+    if compression_config(config) is None:
+        return None
+    parallel = getattr(config, "parallel_config", None)
+    if parallel is None:
+        return None
+    dp_size = int(getattr(parallel, "data_parallel_size", 1))
+    dp_local_size = int(getattr(parallel, "data_parallel_size_local", dp_size))
+    num_ranks = (
+        dp_local_size if getattr(parallel, "local_engines_only", False) else dp_size
+    )
+    if num_ranks <= 1:
+        return None
+    extra = (getattr(params, "extra_args", None) if params is not None else None) or {}
+    identity = extra.get("kv_session") or session_id
+    if not isinstance(identity, str) or not identity:
+        return None
+    digest = hashlib.blake2b(identity.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "little") % num_ranks
 
 
 def prepare_compression_input(config, params, inputs):

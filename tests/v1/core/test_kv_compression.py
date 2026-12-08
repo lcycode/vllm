@@ -84,7 +84,21 @@ def test_compression_scheduler_selection(monkeypatch, model_config):
     from vllm.v1.core.sched.scheduler import Scheduler
 
     config = VllmConfig(model_config=model_config, device_config=DeviceConfig("cpu"))
+    monkeypatch.delenv("VLLM_KV_COMPRESSION_EVENT_LOG", raising=False)
     assert get_compression_scheduler(config) is None
+    monkeypatch.setenv("VLLM_KV_COMPRESSION_EVENT_LOG", "/tmp/kv-events.jsonl")
+    from vllm.v1.kv_compression.monitoring.tracing_scheduler import (
+        TracingAsyncScheduler,
+        TracingScheduler,
+    )
+
+    config.scheduler_config.async_scheduling = True
+    assert get_compression_scheduler(config) is TracingAsyncScheduler
+    config.scheduler_config.async_scheduling = False
+    assert get_compression_scheduler(config) is TracingScheduler
+    config.additional_config = {"kv_event_log": None}
+    assert get_compression_scheduler(config) is None
+    monkeypatch.delenv("VLLM_KV_COMPRESSION_EVENT_LOG", raising=False)
     config.additional_config = {"kv_compression": {"policy": "example.KeepLast"}}
     config.scheduler_config.async_scheduling = False
     config.cache_config.enable_prefix_caching = False
@@ -690,3 +704,121 @@ def test_event_log_records_session_lifecycle_and_kv_overhead(tmp_path, monkeypat
     assert a_end["full_bytes"] > a_end["full_bytes_after"] > 0
     b_end = next(r for r in records if r["event"] == "turn_end" and r["req_id"] == "B")
     assert b_end["status"] == "discarded" and b_end["full_bytes"] > 0
+
+
+def test_compression_scheduler_allows_tp_and_dp_and_rejects_pp(
+    monkeypatch, model_config
+):
+    from vllm.platforms import current_platform
+
+    config = VllmConfig(model_config=model_config, device_config=DeviceConfig("cpu"))
+    config.additional_config = {"kv_compression": {"policy": "example.KeepLast"}}
+    config.scheduler_config.async_scheduling = False
+    config.cache_config.enable_prefix_caching = False
+    config.cache_config.enable_extensible_kv_cache = False
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+
+    config.parallel_config.tensor_parallel_size = 4
+    config.parallel_config.data_parallel_size = 2
+    config.parallel_config.pipeline_parallel_size = 1
+    assert get_compression_scheduler(config) is CompressionScheduler
+
+    config.parallel_config.pipeline_parallel_size = 2
+    with pytest.raises(ValueError, match="PP=1"):
+        get_compression_scheduler(config)
+    config.parallel_config.pipeline_parallel_size = 1
+    config.parallel_config.enable_batch_sharded_sampling = True
+    with pytest.raises(ValueError, match="batch-sharded sampling"):
+        get_compression_scheduler(config)
+
+
+def test_multi_tp_worker_rpc_aggregates_bytes_and_rolls_back_partial_park(
+    tmp_path, monkeypatch
+):
+    import json
+
+    log_path = tmp_path / "kv-events.jsonl"
+    full = FullAttentionSpec(
+        block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    recurrent = MambaSpec(block_size=64, shapes=((1,),), dtypes=(torch.float32,))
+    groups = [KVCacheGroupSpec(["attn"], full), KVCacheGroupSpec(["ssm"], recurrent)]
+    manager = SessionCacheManager(
+        KVCacheConfig(16, [], groups), 64, 64, 2, enable_caching=False
+    )
+    discarded_handles = []
+    fail_rank1_park = False
+
+    def rpc(method, args):
+        if method is worker.initialize_worker:
+            return [{0: 2}, {0: 2}]
+        if method is worker.start_session:
+            return [None, None]
+        if method is worker.park_session:
+            req_id, handle, seen, _ = args
+            m = {
+                "occupied_pages": [5, 1],
+                "occupied_pages_after": [2, 1],
+                "freed_pages": 3,
+                "released_pages": 3,
+                "full_bytes": 160,
+                "full_bytes_after": 64,
+                "recurrent_bytes": 32,
+                "turn_peak_resident": 10,
+                "peak_resident": 10,
+                "turn_peak_full_bytes": 160,
+                "peak_full_bytes": 160,
+                "peak_recurrent_bytes": 32,
+                "peak_total_bytes": 192,
+                "kv_trace": [[10, 10, 160, 32]],
+                "policy": {},
+            }
+            if fail_rank1_park:
+                return [(10, 3, {}, None, m), None]
+            return [(10, 3, {}, None, m), (10, 3, {}, None, dict(m))]
+        if method is worker.discard_parked:
+            discarded_handles.append(args[0])
+            return [None, None]
+        return [None, None]
+
+    manager.bind(
+        rpc,
+        {"policy": "example.KeepLast", "event_log": str(log_path)},
+        dp_rank=1,
+        dp_size=2,
+    )
+    assert manager.event_log.path == tmp_path / "kv-events.dp1.jsonl"
+
+    a = request("A", [1, 2], key="tp-sess")
+    manager.allocate_slots(a, 10)
+    schedule_new(manager, a)
+    a.append_output_token_ids(list(range(3, 12)))
+    a.num_computed_tokens = 10
+    a.status = RequestStatus.FINISHED_STOPPED
+    manager.finish(a)
+    manager.free(a)
+
+    # Partial failure across TP ranks must roll back the parked handle on rank 0.
+    fail_rank1_park = True
+    b = request("B", [1, 2], key="tp-fail")
+    manager.allocate_slots(b, 10)
+    schedule_new(manager, b)
+    b.append_output_token_ids(list(range(3, 12)))
+    b.num_computed_tokens = 10
+    b.status = RequestStatus.FINISHED_STOPPED
+    manager.finish(b)
+    manager.free(b)
+
+    manager.event_log.close()
+    assert len(discarded_handles) == 1
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "kv-events.dp1.jsonl").read_text().splitlines()
+    ]
+    a_end = next(r for r in records if r["event"] == "turn_end" and r["req_id"] == "A")
+    assert a_end["dp_rank"] == 1 and a_end["status"] == "parked"
+    assert a_end["full_bytes"] == 320 and a_end["full_bytes_after"] == 128
+    assert a_end["recurrent_bytes"] == 64 and a_end["peak_total_bytes"] == 384
+    assert a_end["kv_trace"] == [[10, 10, 320, 64]]
+    b_end = next(r for r in records if r["event"] == "turn_end" and r["req_id"] == "B")
+    assert b_end["status"] == "park_failed"

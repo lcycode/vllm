@@ -63,6 +63,7 @@ class Session:
     peak_full_bytes: int = 0
     turn_peak_full_bytes: int = 0
     peak_recurrent_bytes: int = 0
+    peak_total_bytes: int = 0
     released_pages: int = 0
     # Lossless per-turn physical KV transition points:
     # [logical_tokens, resident_tokens, full_bytes, recurrent_bytes].
@@ -197,6 +198,9 @@ class CompressionRunner:
                     )
                     state.peak_recurrent_bytes = max(
                         state.peak_recurrent_bytes, recurrent_bytes
+                    )
+                    state.peak_total_bytes = max(
+                        state.peak_total_bytes, full_bytes + recurrent_bytes
                     )
                     trace_key = (full_bytes, recurrent_bytes, state.evicted)
                     if trace_key != state.trace_last:
@@ -405,6 +409,7 @@ class CompressionRunner:
         state.turn_peak_full_bytes = turn_peak_full_bytes
         state.peak_full_bytes = max(state.peak_full_bytes, turn_peak_full_bytes)
         state.peak_recurrent_bytes = max(state.peak_recurrent_bytes, recurrent)
+        state.peak_total_bytes = max(state.peak_total_bytes, full + recurrent)
         metrics = {
             "occupied_pages": list(counts),
             "occupied_pages_after": after,
@@ -418,6 +423,7 @@ class CompressionRunner:
             "turn_peak_full_bytes": turn_peak_full_bytes,
             "peak_full_bytes": state.peak_full_bytes,
             "peak_recurrent_bytes": state.peak_recurrent_bytes,
+            "peak_total_bytes": state.peak_total_bytes,
         }
         return after, freed, metrics
 
@@ -605,6 +611,7 @@ def discard_active(worker, req_id, seen=None):
             "turn_peak_full_bytes": state.turn_peak_full_bytes,
             "peak_full_bytes": state.peak_full_bytes,
             "peak_recurrent_bytes": state.peak_recurrent_bytes,
+            "peak_total_bytes": state.peak_total_bytes,
         }
     metrics["kv_trace"] = state.turn_trace
     metrics["policy"] = adapter._policy_event_summary(state)
@@ -612,4 +619,4 @@ def discard_active(worker, req_id, seen=None):
 
 
 def discard_parked(worker, handle):
-    del worker.model_runner.kv_compression.parked[handle]
+    worker.model_runner.kv_compression.parked.pop(handle, None)

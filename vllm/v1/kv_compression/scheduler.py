@@ -15,9 +15,14 @@ from vllm.v1.request import Request, RequestStatus
 
 from . import compression_config, worker
 from .allocator import ResidentFullAttentionManager
-from .event_log import KVEventLog, resolve_event_log_path
 from .markers import MarkerProfile, request_markers
+from .monitoring.event_log import (
+    KVEventLog,
+    event_log_path_for_rank,
+    resolve_event_log_path,
+)
 from .schedule import MAX_BRANCHES_PER_SESSION, ForwardLimit, IdlePool, layout_for
+from .tp import aggregate_rank_metrics, require_uniform
 
 logger = init_logger(__name__)
 SessionKey = tuple[str | None, str] | tuple[str | None, str, MarkerProfile]
@@ -69,7 +74,7 @@ class Snapshot:
 class SessionCacheManager(KVCacheManager):
     """Idle sessions own private pages which can be evicted under pressure."""
 
-    def bind(self, rpc, config):
+    def bind(self, rpc, config, *, dp_rank: int = 0, dp_size: int = 1):
         self.max_idle = config.get("max_idle_sessions", 16)
         self.protected_tokens = config.get("protected_tokens")
         if type(self.max_idle) is not int or self.max_idle < 1:
@@ -78,8 +83,13 @@ class SessionCacheManager(KVCacheManager):
             type(self.protected_tokens) is not int or self.protected_tokens < 0
         ):
             raise ValueError("protected_tokens must be a nonnegative integer")
+        self.dp_rank = int(dp_rank)
+        self.dp_size = int(dp_size)
         self.rpc = rpc
-        (result,) = rpc(worker.initialize_worker, args=(config,))
+        result = require_uniform(
+            rpc(worker.initialize_worker, args=(config,)),
+            "initialize_worker",
+        )
         self.full_groups, self.schedule_options = (
             result if isinstance(result, (tuple, list)) else (result, None)
         )
@@ -99,7 +109,11 @@ class SessionCacheManager(KVCacheManager):
         self.needs_rebuild: set[str] = set()
         self.prefix_misses: dict[str, tuple[int, int]] = {}
         self.handles = itertools.count()
-        self.event_log = KVEventLog(resolve_event_log_path(config))
+        self.event_log = KVEventLog(
+            event_log_path_for_rank(
+                resolve_event_log_path(config), self.dp_rank, self.dp_size
+            )
+        )
         self.initial_boundary_fn = None
         if self.schedule_options and isinstance(config.get("policy"), str):
             try:
@@ -127,6 +141,7 @@ class SessionCacheManager(KVCacheManager):
         self.event_log.emit(
             "idle_evict",
             session_id=session_id,
+            dp_rank=self.dp_rank,
             reason=reason,
             logical_tokens=len(snapshot.tokens),
             retained_tokens=snapshot.retained,
@@ -399,7 +414,10 @@ class SessionCacheManager(KVCacheManager):
                 prompt,
                 markers,
             )
-            (cold_limit,) = self.rpc(worker.start_session, args=args)
+            cold_limit = require_uniform(
+                self.rpc(worker.start_session, args=args),
+                "start_session",
+            )
             if handle is None and limit is not None and cold_limit is not None:
                 limit.update(cold_limit, self.schedule_options["capacity"])
             self.active[new.req_id] = (key, protected)
@@ -407,6 +425,7 @@ class SessionCacheManager(KVCacheManager):
             start_fields = {
                 "req_id": new.req_id,
                 "session_id": _session_id(key),
+                "dp_rank": self.dp_rank,
                 "cause": cause,
                 "prompt_tokens": req.num_prompt_tokens,
                 "reused_tokens": reused,
@@ -467,29 +486,35 @@ class SessionCacheManager(KVCacheManager):
         before = snap.retained
         tables = {g: [b.block_id for b in snap.blocks[g]] for g in self.full_groups}
         counts = [len(group) for group in snap.blocks]
-        (result,) = self.rpc(
+        rank_results = self.rpc(
             worker.reclaim_parked,
             args=(snap.handle, seen, tables, counts, reason, reserve),
         )
-        if result is not None:
-            retained, next_event, metrics = result
-            self.release_tail(snap.blocks, retained)
-            snap.retained = retained
-            if next_event is not None and snap.limit is not None:
-                cap_boundary = seen + self.schedule_options["capacity"] - retained
-                snap.limit.update(next_event, cap_boundary)
-            self.event_log.emit(
-                "compact",
-                req_id=req_id,
-                session_id=session_id,
-                reason=reason,
-                logical_tokens=seen,
-                resident_before=before,
-                resident_after=retained,
-                **metrics,
-            )
-            return retained
-        return None
+        if not rank_results or any(result is None for result in rank_results):
+            return None
+        decisions = [(r[0], r[1]) for r in rank_results]
+        if any(decision != decisions[0] for decision in decisions[1:]):
+            logger.error("TP workers diverged in reclaim_parked: %r", decisions)
+            return None
+        retained, next_event = decisions[0]
+        metrics = aggregate_rank_metrics([r[2] for r in rank_results])
+        self.release_tail(snap.blocks, retained)
+        snap.retained = retained
+        if next_event is not None and snap.limit is not None:
+            cap_boundary = seen + self.schedule_options["capacity"] - retained
+            snap.limit.update(next_event, cap_boundary)
+        self.event_log.emit(
+            "compact",
+            req_id=req_id,
+            session_id=session_id,
+            dp_rank=self.dp_rank,
+            reason=reason,
+            logical_tokens=seen,
+            resident_before=before,
+            resident_after=retained,
+            **metrics,
+        )
+        return retained
 
     def compact_active(self, req_ids, requests, events=None):
         work = {}
@@ -501,16 +526,26 @@ class SessionCacheManager(KVCacheManager):
                     work[req_id] += events[req_id]
         if not work:
             return []
-        (results,) = self.rpc(worker.compact_active, args=(work,))
+        rank_results = self.rpc(worker.compact_active, args=(work,))
         failed = []
         for req_id, args in work.items():
             seen = args[0]
             before = seen - self.num_evicted_tokens.get(req_id, 0)
-            result = results[req_id]
-            if result is None:
+            per_rank = [results[req_id] for results in rank_results]
+            if not per_rank or any(item is None for item in per_rank):
                 failed.append(req_id)
                 continue
-            retained, limit, metrics = result
+            decisions = [(item[0], item[1]) for item in per_rank]
+            if any(decision != decisions[0] for decision in decisions[1:]):
+                logger.error(
+                    "TP workers diverged in compact_active for %s: %r",
+                    req_id,
+                    decisions,
+                )
+                failed.append(req_id)
+                continue
+            retained, limit = decisions[0]
+            metrics = aggregate_rank_metrics([item[2] for item in per_rank])
             if limit is not None:
                 cap_boundary = (
                     seen + self.schedule_options["capacity"] - retained
@@ -534,6 +569,7 @@ class SessionCacheManager(KVCacheManager):
                 "compact",
                 req_id=req_id,
                 session_id=_session_id(key),
+                dp_rank=self.dp_rank,
                 reason=reason,
                 logical_tokens=seen,
                 resident_before=before,
@@ -559,12 +595,18 @@ class SessionCacheManager(KVCacheManager):
             )
         ):
             before = max(0, seen - self.num_evicted_tokens.get(req_id, 0))
-            (metrics,) = self.rpc(worker.discard_active, args=(req_id, seen))
+            rank_metrics = [
+                m
+                for m in self.rpc(worker.discard_active, args=(req_id, seen))
+                if m is not None
+            ]
+            metrics = aggregate_rank_metrics(rank_metrics) if rank_metrics else {}
             del self.active[req_id]
             self.event_log.emit(
                 "turn_end",
                 req_id=req_id,
                 session_id=_session_id(key),
+                dp_rank=self.dp_rank,
                 status="discarded",
                 finish_status=request.status.name,
                 prompt_tokens=request.num_prompt_tokens,
@@ -573,21 +615,34 @@ class SessionCacheManager(KVCacheManager):
                 resident_before=before,
                 resident_after=0,
                 protected_tokens=protected,
-                **(metrics or {}),
+                **metrics,
             )
             return
         blocks = [manager.req_to_blocks[req_id] for manager in self.managers]
         tables = self.compression_tables(req_id, seen)
         handle = next(self.handles)
-        (result,) = self.rpc(
+        rank_results = self.rpc(
             worker.park_session, args=(req_id, handle, seen, tables)
         )
-        if result is None:
+        invalid = not rank_results or any(result is None for result in rank_results)
+        if not invalid:
+            decisions = [(r[0], r[1], r[3]) for r in rank_results]
+            if any(decision != decisions[0] for decision in decisions[1:]):
+                logger.error(
+                    "TP workers diverged in park_session for %s: %r",
+                    req_id,
+                    decisions,
+                )
+                invalid = True
+        if invalid:
+            if any(result is not None for result in rank_results):
+                self.rpc(worker.discard_parked, args=(handle,))
             del self.active[req_id]
             self.event_log.emit(
                 "turn_end",
                 req_id=req_id,
                 session_id=_session_id(key),
+                dp_rank=self.dp_rank,
                 status="park_failed",
                 finish_status=request.status.name,
                 prompt_tokens=request.num_prompt_tokens,
@@ -596,7 +651,8 @@ class SessionCacheManager(KVCacheManager):
                 protected_tokens=protected,
             )
             return
-        before, retained, stats, next_event, metrics = result
+        before, retained, stats, next_event, _ = rank_results[0]
+        metrics = aggregate_rank_metrics([r[4] for r in rank_results])
         freed = self.release_tail(blocks, retained)
         limit = self.limits.get(req_id)
         if limit and next_event is not None:
@@ -638,6 +694,7 @@ class SessionCacheManager(KVCacheManager):
             "turn_end",
             req_id=req_id,
             session_id=_session_id(key),
+            dp_rank=self.dp_rank,
             status="parked",
             finish_status=request.status.name,
             prompt_tokens=request.num_prompt_tokens,
@@ -676,6 +733,7 @@ class SessionCacheManager(KVCacheManager):
                 "preemption",
                 req_id=request.request_id,
                 session_id=_session_id(key),
+                dp_rank=self.dp_rank,
                 logical_tokens=request.num_computed_tokens,
             )
 
@@ -695,7 +753,12 @@ class CompressionScheduler(Scheduler):
         config = compression_config(self.vllm_config)
         if config is None:
             raise ValueError("CompressionScheduler requires a kv_compression config")
-        self.kv_cache_manager.bind(rpc, config)
+        self.kv_cache_manager.bind(
+            rpc,
+            config,
+            dp_rank=self.parallel_config.data_parallel_rank,
+            dp_size=self.parallel_config.data_parallel_size,
+        )
 
     @staticmethod
     def validate_config(config, compression):
@@ -716,8 +779,10 @@ class CompressionScheduler(Scheduler):
         parallel = config.parallel_config
         if (
             not current_platform.is_cuda()
-            or parallel.world_size != 1
-            or parallel.data_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or getattr(parallel, "decode_context_parallel_size", 1) != 1
+            or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+            or bool(getattr(parallel, "enable_batch_sharded_sampling", False))
             or parallel.use_ubatching
             or config.scheduler_config.async_scheduling
             or config.cache_config.enable_prefix_caching
@@ -733,11 +798,12 @@ class CompressionScheduler(Scheduler):
             or config.model_config.is_diffusion
         ):
             raise ValueError(
-                "kv_compression requires single-GPU CUDA generation with "
+                "kv_compression requires CUDA generation with PP=1, "
                 "--enforce-eager --no-async-scheduling --no-enable-prefix-caching "
                 "--no-enable-extensible-kv-cache and CompressionScheduler. "
-                "Speculation, microbatching, routed expert capture, diffusion, "
-                "KV offloading and cache transfer are unsupported."
+                "Pipeline/context parallelism, batch-sharded sampling, speculation, "
+                "microbatching, routed expert capture, diffusion, KV offloading "
+                "and cache transfer are unsupported."
             )
 
     def _limit_forward(self, request, start, tokens):

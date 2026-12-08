@@ -7,8 +7,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-    from .scheduler import CompressionScheduler
-
 _POLICY_PATHS = {
     "fullkv": "vllm.v1.kv_compression.policy.KVCompressionPolicy",
     "actkv": "vllm.v1.kv_compression.methods.actkv.ActKVPolicy",
@@ -46,10 +44,30 @@ def get_prompt_labeler(config: "VllmConfig"):
 
 def get_compression_scheduler(
     config: "VllmConfig",
-) -> type["CompressionScheduler"] | None:
+):
     options = compression_config(config)
     if options is None:
-        return None
+        from .monitoring.event_log import resolve_tracing_event_log_path
+
+        if resolve_tracing_event_log_path(config) is None:
+            return None
+        if (
+            config.scheduler_config.scheduler_cls is not None
+            or config.model_config.runner_type != "generate"
+            or config.model_config.is_diffusion
+        ):
+            return None
+
+        from .monitoring.tracing_scheduler import (
+            TracingAsyncScheduler,
+            TracingScheduler,
+        )
+
+        return (
+            TracingAsyncScheduler
+            if config.scheduler_config.async_scheduling
+            else TracingScheduler
+        )
 
     from .scheduler import CompressionScheduler
 

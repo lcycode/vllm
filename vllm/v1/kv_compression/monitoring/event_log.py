@@ -28,6 +28,32 @@ def resolve_event_log_path(config: dict[str, Any]) -> str | None:
     return env_value or None
 
 
+def resolve_tracing_event_log_path(vllm_config: Any) -> str | None:
+    """Resolve event-log path for native FullKV tracing when compression is off."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional, dict) and "kv_event_log" in additional:
+        value = additional["kv_event_log"]
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("kv_event_log must be a non-empty path string")
+        return value.strip()
+    env_value = os.environ.get(EVENT_LOG_ENV, "").strip()
+    return env_value or None
+
+
+def event_log_path_for_rank(
+    path: str | Path | None, dp_rank: int = 0, dp_size: int = 1
+) -> str | None:
+    """Shard event-log path by DP rank so DP replicas never contend on one file."""
+    if path is None:
+        return None
+    if dp_size <= 1:
+        return str(path)
+    base = Path(path)
+    return str(base.with_name(f"{base.stem}.dp{dp_rank}{base.suffix}"))
+
+
 class KVEventLog:
     """Append-only JSONL sink for KV session lifecycle and memory events."""
 
